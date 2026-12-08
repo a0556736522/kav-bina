@@ -14,10 +14,10 @@ import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash"; // הכי מהיר בבדיקות (כ-3 שניות)
 // מודלים חלופיים: אם המודל הראשי עמוס (503) או לא זמין, מנסים את הבא ברשימה
 const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS ||
-  "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+  "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite")
   .split(",").map((m) => m.trim()).filter(Boolean);
 const GEMINI_MODELS = [GEMINI_MODEL, ...GEMINI_FALLBACKS.filter((m) => m !== GEMINI_MODEL)];
 // שגיאות שבהן כדאי לנסות מודל אחר: עומס, מגבלת שימוש, מודל לא קיים, תקלה בשרת
@@ -52,8 +52,8 @@ const RETRY_PROMPT = "לא שמעתי טוב, נא לומר שוב את השאל
 const ERROR_TEXT = "סליחה, הייתה תקלה זמנית, נסו שוב אחרי הצליל";
 const BUSY_TEXT = "סליחה, הקו עמוס כרגע, נסו שוב בעוד כמה דקות";
 const MAX_ANSWER_CHARS = 1500; // הגבלת אורך התשובה המוקראת
-const MODEL_TIMEOUT_MS = 15000; // זמן מקסימלי לכל מודל
-const TOTAL_TIMEOUT_MS = 25000; // זמן מקסימלי לכל הניסיונות יחד, כדי שימות המשיח לא יוותר על השרת
+const MODEL_TIMEOUT_MS = 12000; // זמן מקסימלי לכל מודל
+const TOTAL_TIMEOUT_MS = 28000; // זמן מקסימלי לכל הניסיונות יחד, כדי שימות המשיח לא יוותר על השרת
 
 const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen }
 const MAX_TURNS = 20;
