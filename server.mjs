@@ -15,6 +15,13 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+// מודלים חלופיים: אם המודל הראשי עמוס (503) או לא זמין, מנסים את הבא ברשימה
+const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS ||
+  "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+  .split(",").map((m) => m.trim()).filter(Boolean);
+const GEMINI_MODELS = [GEMINI_MODEL, ...GEMINI_FALLBACKS.filter((m) => m !== GEMINI_MODEL)];
+// שגיאות שבהן כדאי לנסות מודל אחר: עומס, מגבלת שימוש, מודל לא קיים, תקלה בשרת
+const RETRY_STATUSES = new Set([404, 429, 500, 503]);
 const YEMOT_TOKEN = process.env.YEMOT_TOKEN || ""; // מפתח API מממשק חומת האש של ימות המשיח
 const REC_FOLDER = process.env.REC_FOLDER || "/99"; // תיקייה במערכת לשמירת ההקלטות הזמניות
 const SECRET = process.env.LINE_SECRET || ""; // אם מוגדר, ימות המשיח צריך לשלוח key=...
@@ -101,24 +108,38 @@ async function askGemini(history, audio) {
       ],
     },
   ];
-  const res = await fetch(`${GEMINI_API}models/${GEMINI_MODEL}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents,
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: "OBJECT",
-          properties: { question: { type: "STRING" }, answer: { type: "STRING" } },
-          required: ["question", "answer"],
-        },
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents,
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: { question: { type: "STRING" }, answer: { type: "STRING" } },
+        required: ["question", "answer"],
       },
-    }),
+    },
   });
-  if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const data = await res.json();
+
+  let data;
+  let lastError;
+  for (const model of GEMINI_MODELS) {
+    const res = await fetch(`${GEMINI_API}models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+      body,
+    });
+    if (res.ok) {
+      data = await res.json();
+      if (model !== GEMINI_MODEL) console.log(`נענה על ידי מודל חלופי: ${model}`);
+      break;
+    }
+    const errText = (await res.text()).slice(0, 300);
+    lastError = new Error(`Gemini ${model} ${res.status}: ${errText}`);
+    if (!RETRY_STATUSES.has(res.status)) throw lastError; // למשל מפתח שגוי - אין טעם לנסות מודל אחר
+    console.warn(`מודל ${model} החזיר ${res.status}, מנסה את הבא`);
+  }
+  if (!data) throw lastError;
   const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
   if (!text) {
     const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason;
