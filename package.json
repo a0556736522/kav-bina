@@ -1,0 +1,13 @@
+{
+  "name": "kav-bina",
+  "version": "2.0.0",
+  "description": "קו בינה מלאכותית לטלפון כשר דרך ימות המשיח, עם Gemini",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

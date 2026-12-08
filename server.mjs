@@ -1,0 +1,217 @@
+// קו בינה מלאכותית לטלפון כשר - שרת לשלוחת API של ימות המשיח, עם Gemini
+//
+// איך זה עובד:
+// 1. המתקשר נכנס לשלוחה. ימות המשיח פונה לשרת הזה.
+// 2. השרת עונה בפקודת read מסוג record: המתקשר מקליט את השאלה (הקלטה רגילה,
+//    בלי זיהוי הדיבור של ימות המשיח, ולכן בלי עלות).
+// 3. השרת מוריד את ההקלטה דרך ה-API של ימות המשיח ושולח אותה ל-Gemini.
+//    Gemini גם מבין את הדיבור וגם עונה, בבקשה אחת.
+// 4. התשובה מוקראת למתקשר (TTS של ימות המשיח), ומיד מוקלטת השאלה הבאה.
+//
+// בלי ספריות חיצוניות: צריך רק Node.js בגרסה 18 ומעלה.
+
+import http from "node:http";
+
+const PORT = process.env.PORT || 3000;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const YEMOT_TOKEN = process.env.YEMOT_TOKEN || ""; // מפתח API מממשק חומת האש של ימות המשיח
+const REC_FOLDER = process.env.REC_FOLDER || "/99"; // תיקייה במערכת לשמירת ההקלטות הזמניות
+const SECRET = process.env.LINE_SECRET || ""; // אם מוגדר, ימות המשיח צריך לשלוח key=...
+
+// כתובות השירותים. אפשר לשנות לצורך בדיקות בלבד.
+const YEMOT_API = process.env.YEMOT_API_URL || "https://www.call2all.co.il/ym/api/";
+const GEMINI_API = process.env.GEMINI_API_URL || "https://generativelanguage.googleapis.com/v1beta/";
+
+// ההנחיות לבינה המלאכותית - אפשר לשנות לפי הצורך
+const SYSTEM_PROMPT = `אתה עוזר קולי בשם "קו הבינה", שעונה בטלפון למתקשרים מטלפון כשר.
+בכל פנייה תקבל הקלטה קולית של המתקשר. הבן מה נאמר בה וענה.
+כללים:
+- ענה תמיד בעברית פשוטה וברורה, במשפטים קצרים, כי התשובה מוקראת בקול.
+- תשובה רגילה: עד 3-4 משפטים. אם המתקשר מבקש פירוט, אפשר יותר, אבל לא יותר מ-10 משפטים.
+- אל תשתמש ברשימות, כוכביות, סימני עיצוב, אימוג'ים, קישורים או כתובות אתרים.
+- כתוב מספרים כך שיהיה נוח להקריא אותם.
+- שמור על לשון נקייה וצנועה, ועל כבוד לערכי היהדות ולמתקשר.
+- אל תעסוק בתכנים לא צנועים, ואם מבקשים - סרב בעדינות והצע נושא אחר.
+- בשאלות הלכה למעשה: תן מידע כללי, והוסף שכדאי לשאול רב מוסמך.
+- אם אתה לא יודע או לא בטוח - אמור זאת בפשטות.
+- אם ההקלטה שקטה או לא ברורה, השאר את השדה question ריק.
+החזר JSON עם שני שדות: question - מה המתקשר אמר, כטקסט; answer - התשובה שלך.`;
+
+const GREETING = "שלום וברוכים הבאים לקו הבינה, אחרי הצליל אמרו את שאלתכם, ובסיום הקישו סולמית";
+const NEXT_PROMPT = "לשאלה נוספת דברו אחרי הצליל, ובסיום הקישו סולמית";
+const RETRY_PROMPT = "לא שמעתי טוב, נא לומר שוב את השאלה אחרי הצליל, ובסיום הקישו סולמית";
+const ERROR_TEXT = "סליחה, הייתה תקלה זמנית, נסו שוב אחרי הצליל";
+
+const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen }
+const MAX_TURNS = 20;
+const CALL_TTL_MS = 30 * 60 * 1000;
+const MAX_REC_SECONDS = 60;
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, c] of calls) if (now - c.lastSeen > CALL_TTL_MS) calls.delete(id);
+}, 60 * 1000).unref();
+
+// ימות המשיח משתמש בתווים . - & = , כמפרידים - מנקים אותם מהטקסט המוקרא
+function toTts(text) {
+  return text
+    .replace(/[*_#`>\[\]()"]/g, " ")
+    .replace(/[.!?;:]+/g, ",")
+    .replace(/[-–—=&]/g, " ")
+    .replace(/\s*\n+\s*/g, ", ")
+    .replace(/,(\s*,)+/g, ",")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .replace(/^,|,$/g, "")
+    .trim();
+}
+
+// מקריא טקסט ומקליט את המתקשר לקובץ <REC_FOLDER>/<name>.wav
+// שדות ההקלטה: שם פרמטר, no = לשאול מחדש, record, תיקייה, שם קובץ,
+// no = בלי תפריט אישור, no = לא לשמור בניתוק, no = לא להוסיף לקובץ קיים, אורך מינימלי, אורך מקסימלי
+function askToRecord(call, callId, text) {
+  call.turn += 1;
+  const name = `${callId.replace(/[^A-Za-z0-9]/g, "")}_${call.turn}`;
+  call.pendingPath = `${REC_FOLDER}/${name}.wav`;
+  return `read=t-${toTts(text)}=rec,no,record,${REC_FOLDER},${name},no,no,no,1,${MAX_REC_SECONDS}`;
+}
+
+async function downloadRecording(path) {
+  const url = `${YEMOT_API}DownloadFile?token=${encodeURIComponent(YEMOT_TOKEN)}&path=${encodeURIComponent("ivr2:" + path)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`הורדת ההקלטה נכשלה: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+// מחיקת ההקלטה מהמערכת אחרי השימוש (לא קריטי אם נכשל)
+function deleteRecording(path) {
+  const url = `${YEMOT_API}FileAction?token=${encodeURIComponent(YEMOT_TOKEN)}&action=delete&what0=${encodeURIComponent("ivr2:" + path)}`;
+  fetch(url).catch((e) => console.error("מחיקת הקלטה נכשלה:", e.message));
+}
+
+async function askGemini(history, audio) {
+  const contents = [
+    ...history,
+    {
+      role: "user",
+      parts: [
+        { inlineData: { mimeType: "audio/wav", data: audio.toString("base64") } },
+        { text: "זו ההקלטה של המתקשר. ענה לפי ההנחיות." },
+      ],
+    },
+  ];
+  const res = await fetch(`${GEMINI_API}models/${GEMINI_MODEL}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents,
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          properties: { question: { type: "STRING" }, answer: { type: "STRING" } },
+          required: ["question", "answer"],
+        },
+      },
+    }),
+  });
+  if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const data = await res.json();
+  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+  if (!text) {
+    const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason;
+    if (reason) return { question: "?", answer: "סליחה, על זה אני לא יכול לענות. אפשר לשאול משהו אחר" };
+    throw new Error("Gemini החזיר תשובה ריקה");
+  }
+  const parsed = JSON.parse(text);
+  return { question: (parsed.question || "").trim(), answer: (parsed.answer || "").trim() };
+}
+
+async function handle(params) {
+  const callId = params.ApiCallId || "unknown";
+
+  if (params.hangup === "yes") {
+    calls.delete(callId);
+    return "noop=hangup";
+  }
+
+  let call = calls.get(callId);
+  if (!call) {
+    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now() };
+    calls.set(callId, call);
+    return askToRecord(call, callId, GREETING);
+  }
+  call.lastSeen = Date.now();
+
+  const path = call.pendingPath;
+  if (!path) return askToRecord(call, callId, GREETING);
+
+  let result;
+  try {
+    const audio = await downloadRecording(path);
+    deleteRecording(path);
+    result = await askGemini(call.history, audio);
+  } catch (err) {
+    console.error(`[${callId}] שגיאה:`, err.message);
+    return askToRecord(call, callId, ERROR_TEXT);
+  }
+
+  if (!result.question || !result.answer) return askToRecord(call, callId, RETRY_PROMPT);
+
+  console.log(`[${callId}] ${params.ApiPhone || ""} שאל: ${result.question}`);
+  console.log(`[${callId}] ענה: ${result.answer}`);
+
+  // ההיסטוריה נשמרת כטקסט (לא כהקלטות), כדי שהבקשות יישארו קטנות
+  call.history.push(
+    { role: "user", parts: [{ text: result.question }] },
+    { role: "model", parts: [{ text: JSON.stringify(result) }] },
+  );
+  if (call.history.length > MAX_TURNS * 2) {
+    call.history.splice(0, call.history.length - MAX_TURNS * 2);
+  }
+
+  return askToRecord(call, callId, `${result.answer}, ${NEXT_PROMPT}`);
+}
+
+function readParams(req) {
+  return new Promise((resolve) => {
+    const url = new URL(req.url, "http://localhost");
+    const params = Object.fromEntries(url.searchParams);
+    if (req.method !== "POST") return resolve(params);
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      for (const [k, v] of new URLSearchParams(body)) params[k] = v;
+      resolve(params);
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const path = new URL(req.url, "http://localhost").pathname;
+  if (path === "/health") {
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("ok");
+  }
+  if (path !== "/yemot") {
+    res.writeHead(404);
+    return res.end();
+  }
+  const params = await readParams(req);
+  if (SECRET && params.key !== SECRET) {
+    res.writeHead(403);
+    return res.end();
+  }
+  const reply = await handle(params);
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end(reply);
+});
+
+if (!GEMINI_API_KEY) console.warn("אזהרה: GEMINI_API_KEY לא מוגדר");
+if (!YEMOT_TOKEN) console.warn("אזהרה: YEMOT_TOKEN לא מוגדר");
+
+server.listen(PORT, () => {
+  console.log(`קו הבינה (Gemini) פועל על פורט ${PORT}, כתובת: /yemot`);
+});
