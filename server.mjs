@@ -43,12 +43,17 @@ const SYSTEM_PROMPT = `אתה עוזר קולי בשם "קו הבינה", שעו
 - בשאלות הלכה למעשה: תן מידע כללי, והוסף שכדאי לשאול רב מוסמך.
 - אם אתה לא יודע או לא בטוח - אמור זאת בפשטות.
 - אם ההקלטה שקטה או לא ברורה, השאר את השדה question ריק.
-החזר JSON עם שני שדות: question - מה המתקשר אמר, כטקסט; answer - התשובה שלך.`;
+- אם המתקשר מבקש לסיים את השיחה (למשל "תודה, להתראות", "זהו", "סיימתי"), סמן end כ-true וענה בברכת פרידה קצרה.
+החזר JSON עם השדות: question - מה המתקשר אמר, כטקסט; answer - התשובה שלך; end - האם לסיים את השיחה.`;
 
-const GREETING = "שלום וברוכים הבאים לקו הבינה, אחרי הצליל אמרו את שאלתכם, ובסיום הקישו סולמית";
-const NEXT_PROMPT = "לשאלה נוספת דברו אחרי הצליל, ובסיום הקישו סולמית";
+const GREETING = "שלום וברוכים הבאים לקו הבינה, אחרי הצליל אמרו את שאלתכם, ובסיום הקישו סולמית, לסיום השיחה אמרו להתראות";
+const NEXT_PROMPT = "שאלה נוספת, אחרי הצליל";
 const RETRY_PROMPT = "לא שמעתי טוב, נא לומר שוב את השאלה אחרי הצליל, ובסיום הקישו סולמית";
 const ERROR_TEXT = "סליחה, הייתה תקלה זמנית, נסו שוב אחרי הצליל";
+const BUSY_TEXT = "סליחה, הקו עמוס כרגע, נסו שוב בעוד כמה דקות";
+const MAX_ANSWER_CHARS = 1500; // הגבלת אורך התשובה המוקראת
+const MODEL_TIMEOUT_MS = 15000; // זמן מקסימלי לכל מודל
+const TOTAL_TIMEOUT_MS = 25000; // זמן מקסימלי לכל הניסיונות יחד, כדי שימות המשיח לא יוותר על השרת
 
 const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen }
 const MAX_TURNS = 20;
@@ -62,7 +67,14 @@ setInterval(() => {
 
 // ימות המשיח משתמש בתווים . - & = , כמפרידים - מנקים אותם מהטקסט המוקרא
 function toTts(text) {
+  if (text.length > MAX_ANSWER_CHARS) {
+    const cut = text.slice(0, MAX_ANSWER_CHARS);
+    text = cut.slice(0, Math.max(cut.lastIndexOf("."), cut.lastIndexOf(","), 200));
+  }
   return text
+    .replace(/(\d)\.(\d)/g, "$1 נקודה $2") // 3.5 -> שלוש נקודה חמש
+    .replace(/(\d)\s*[-–—]\s*(\d)/g, "$1 עד $2") // 5-10 -> 5 עד 10
+    .replace(/%/g, " אחוז")
     .replace(/[*_#`>\[\]()"]/g, " ")
     .replace(/[.!?;:]+/g, ",")
     .replace(/[-–—=&]/g, " ")
@@ -115,20 +127,38 @@ async function askGemini(history, audio) {
       responseMimeType: "application/json",
       responseSchema: {
         type: "OBJECT",
-        properties: { question: { type: "STRING" }, answer: { type: "STRING" } },
-        required: ["question", "answer"],
+        properties: {
+          question: { type: "STRING" },
+          answer: { type: "STRING" },
+          end: { type: "BOOLEAN" },
+        },
+        required: ["question", "answer", "end"],
       },
     },
   });
 
   let data;
   let lastError;
+  let allBusy = true;
+  const deadline = Date.now() + TOTAL_TIMEOUT_MS;
   for (const model of GEMINI_MODELS) {
-    const res = await fetch(`${GEMINI_API}models/${model}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-      body,
-    });
+    const timeLeft = deadline - Date.now();
+    if (timeLeft < 3000) break; // לא נשאר מספיק זמן לנסות עוד מודל
+    let res;
+    try {
+      res = await fetch(`${GEMINI_API}models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+        body,
+        signal: AbortSignal.timeout(Math.min(MODEL_TIMEOUT_MS, timeLeft)),
+      });
+    } catch (e) {
+      // תם הזמן או בעיית רשת - עוברים למודל הבא
+      lastError = new Error(`Gemini ${model}: ${e.name === "TimeoutError" ? "תם הזמן" : e.message}`);
+      allBusy = false;
+      console.warn(`מודל ${model} לא ענה בזמן, מנסה את הבא`);
+      continue;
+    }
     if (res.ok) {
       data = await res.json();
       if (model !== GEMINI_MODEL) console.log(`נענה על ידי מודל חלופי: ${model}`);
@@ -137,9 +167,13 @@ async function askGemini(history, audio) {
     const errText = (await res.text()).slice(0, 300);
     lastError = new Error(`Gemini ${model} ${res.status}: ${errText}`);
     if (!RETRY_STATUSES.has(res.status)) throw lastError; // למשל מפתח שגוי - אין טעם לנסות מודל אחר
+    if (res.status !== 429 && res.status !== 503) allBusy = false;
     console.warn(`מודל ${model} החזיר ${res.status}, מנסה את הבא`);
   }
-  if (!data) throw lastError;
+  if (!data) {
+    lastError.busy = allBusy; // כל המודלים עמוסים או במגבלת שימוש
+    throw lastError;
+  }
   const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
   if (!text) {
     const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason;
@@ -147,7 +181,11 @@ async function askGemini(history, audio) {
     throw new Error("Gemini החזיר תשובה ריקה");
   }
   const parsed = JSON.parse(text);
-  return { question: (parsed.question || "").trim(), answer: (parsed.answer || "").trim() };
+  return {
+    question: (parsed.question || "").trim(),
+    answer: (parsed.answer || "").trim(),
+    end: parsed.end === true,
+  };
 }
 
 async function handle(params) {
@@ -176,7 +214,7 @@ async function handle(params) {
     result = await askGemini(call.history, audio);
   } catch (err) {
     console.error(`[${callId}] שגיאה:`, err.message);
-    return askToRecord(call, callId, ERROR_TEXT);
+    return askToRecord(call, callId, err.busy ? BUSY_TEXT : ERROR_TEXT);
   }
 
   if (!result.question || !result.answer) return askToRecord(call, callId, RETRY_PROMPT);
@@ -191,6 +229,12 @@ async function handle(params) {
   );
   if (call.history.length > MAX_TURNS * 2) {
     call.history.splice(0, call.history.length - MAX_TURNS * 2);
+  }
+
+  // המתקשר ביקש לסיים: מקריאים ברכת פרידה ומנתקים
+  if (result.end) {
+    calls.delete(callId);
+    return `id_list_message=t-${toTts(result.answer)}&go_to_folder=hangup`;
   }
 
   return askToRecord(call, callId, `${result.answer}, ${NEXT_PROMPT}`);
@@ -236,3 +280,14 @@ if (!YEMOT_TOKEN) console.warn("אזהרה: YEMOT_TOKEN לא מוגדר");
 server.listen(PORT, () => {
   console.log(`קו הבינה (Gemini) פועל על פורט ${PORT}, כתובת: /yemot`);
 });
+
+// שמירה על השרת ער: בחבילה החינמית של Render השרת נרדם אחרי 15 דקות בלי פניות,
+// וההתעוררות לוקחת עד דקה - ימות המשיח עלול לוותר ולהשמיע "אין מענה משרת API".
+// Render מגדיר את RENDER_EXTERNAL_URL אוטומטית. אפשר לבטל עם KEEP_AWAKE=no
+const SELF_URL = process.env.RENDER_EXTERNAL_URL;
+if (SELF_URL && process.env.KEEP_AWAKE !== "no") {
+  setInterval(() => {
+    fetch(`${SELF_URL}/health`).catch(() => {});
+  }, 10 * 60 * 1000);
+  console.log("שמירה על השרת ער: פעילה");
+}
