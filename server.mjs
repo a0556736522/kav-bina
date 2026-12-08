@@ -8,6 +8,13 @@
 //    Gemini גם מבין את הדיבור וגם עונה, בבקשה אחת.
 // 4. התשובה מוקראת למתקשר (TTS של ימות המשיח), ומיד מוקלטת השאלה הבאה.
 //
+// תוספות:
+// - זיכרון בין שיחות: השאלות והתשובות האחרונות של כל מספר טלפון נשמרות
+//   כקובץ טקסט במערכת ימות המשיח עצמה, ונטענות כשהמתקשר חוזר.
+// - זמני הגעה של אוטובוסים בזמן אמת לפי מספר תחנה (דרך curlbus.app).
+// - תכנון מסלול בתחבורה ציבורית בעזרת חיפוש בגוגל (gemini-2.5-flash-lite,
+//   שמציע חיפוש בחינם עד 500 פעמים ביום).
+//
 // בלי ספריות חיצוניות: צריך רק Node.js בגרסה 18 ומעלה.
 
 import http from "node:http";
@@ -20,15 +27,21 @@ const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS ||
   "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite")
   .split(",").map((m) => m.trim()).filter(Boolean);
 const GEMINI_MODELS = [GEMINI_MODEL, ...GEMINI_FALLBACKS.filter((m) => m !== GEMINI_MODEL)];
+// מודל לחיפוש בגוגל: במודלים החדשים החיפוש לא כלול בחבילה החינמית, ב-2.5 כן (500 ביום)
+const SEARCH_MODELS = (process.env.GEMINI_SEARCH_MODELS || "gemini-2.5-flash-lite")
+  .split(",").map((m) => m.trim()).filter(Boolean);
 // שגיאות שבהן כדאי לנסות מודל אחר: עומס, מגבלת שימוש, מודל לא קיים, תקלה בשרת
 const RETRY_STATUSES = new Set([404, 429, 500, 503]);
 const YEMOT_TOKEN = process.env.YEMOT_TOKEN || ""; // מפתח API מממשק חומת האש של ימות המשיח
-const REC_FOLDER = process.env.REC_FOLDER || "/99"; // תיקייה במערכת לשמירת ההקלטות הזמניות
+const REC_FOLDER = process.env.REC_FOLDER || "/99"; // תיקייה במערכת להקלטות זמניות ולקבצי זיכרון
 const SECRET = process.env.LINE_SECRET || ""; // אם מוגדר, ימות המשיח צריך לשלוח key=...
+const MEMORY_ENABLED = process.env.MEMORY !== "no"; // זיכרון בין שיחות. לביטול: MEMORY=no
+const MEMORY_TURNS = 10; // כמה שאלות-תשובות לזכור מכל מתקשר
 
 // כתובות השירותים. אפשר לשנות לצורך בדיקות בלבד.
 const YEMOT_API = process.env.YEMOT_API_URL || "https://www.call2all.co.il/ym/api/";
 const GEMINI_API = process.env.GEMINI_API_URL || "https://generativelanguage.googleapis.com/v1beta/";
+const BUS_API = process.env.BUS_API_URL || "https://curlbus.app/";
 
 // ההנחיות לבינה המלאכותית - אפשר לשנות לפי הצורך
 const SYSTEM_PROMPT = `אתה עוזר קולי בשם "קו הבינה", שעונה בטלפון למתקשרים מטלפון כשר.
@@ -44,18 +57,36 @@ const SYSTEM_PROMPT = `אתה עוזר קולי בשם "קו הבינה", שעו
 - אם אתה לא יודע או לא בטוח - אמור זאת בפשטות.
 - אם ההקלטה שקטה או לא ברורה, השאר את השדה question ריק.
 - אם המתקשר מבקש לסיים את השיחה (למשל "תודה, להתראות", "זהו", "סיימתי"), סמן end כ-true וענה בברכת פרידה קצרה.
-החזר JSON עם השדות: question - מה המתקשר אמר, כטקסט; answer - התשובה שלך; end - האם לסיים את השיחה.`;
+- אם המתקשר מבקש לשמוע שוב ("תחזור", "לא הבנתי", "עוד פעם"), חזור על התשובה הקודמת.
+- אם המתקשר שואל על שיחות קודמות ("מה שאלתי בפעם הקודמת"), ענה לפי "שיחות קודמות" למטה.
+תחבורה ציבורית (השדה action):
+- "bus_arrivals": המתקשר שואל מתי מגיע אוטובוס לתחנה ואמר מספר תחנה. מלא stop_code (ספרות בלבד),
+  ואם ציין קו - גם line (מספר הקו כפי שנאמר, למשל "402"). אם רוצה זמני הגעה ולא אמר מספר תחנה,
+  אל תשתמש ב-action, ובקש ממנו את מספר התחנה (מופיע על השלט בתחנה).
+- "route_search": המתקשר שואל איך להגיע ממקום למקום בתחבורה ציבורית, או על קווים, לוחות זמנים
+  ושעות פעילות. מלא search_query - שאלה מלאה וברורה בעברית שכוללת מוצא, יעד ופרטים שנאמרו.
+- אחרת: "none".
+כשה-action אינו none, השדה answer יכול להיות קצר, הוא לא יוקרא.
+החזר JSON עם השדות: question - מה המתקשר אמר, כטקסט; answer - התשובה שלך; end - האם לסיים את השיחה;
+action, stop_code, line, search_query כמתואר.`;
+
+const SEARCH_PROMPT = `אתה עוזר תחבורה ציבורית בישראל, שעונה בטלפון. חפש בגוגל ותן תשובה מעשית:
+אילו קווים לקחת, מאיזו תחנה, איפה להחליף, וכמה זמן זה לוקח בערך.
+ענה בעברית פשוטה, עד 6 משפטים קצרים, בלי רשימות, סימנים או קישורים, כי התשובה מוקראת בקול.
+אם המידע לא ודאי, אמור זאת והמלץ לבדוק גם בקו המידע של משרד התחבורה בטלפון כוכבית 8787.`;
 
 const GREETING = "שלום וברוכים הבאים לקו הבינה, אחרי הצליל אמרו את שאלתכם, ובסיום הקישו סולמית, לסיום השיחה אמרו להתראות";
+const GREETING_BACK = "שלום וברוכים השבים לקו הבינה, אחרי הצליל אמרו את שאלתכם, ובסיום הקישו סולמית";
 const NEXT_PROMPT = "שאלה נוספת, אחרי הצליל";
 const RETRY_PROMPT = "לא שמעתי טוב, נא לומר שוב את השאלה אחרי הצליל, ובסיום הקישו סולמית";
 const ERROR_TEXT = "סליחה, הייתה תקלה זמנית, נסו שוב אחרי הצליל";
 const BUSY_TEXT = "סליחה, הקו עמוס כרגע, נסו שוב בעוד כמה דקות";
 const MAX_ANSWER_CHARS = 1500; // הגבלת אורך התשובה המוקראת
 const MODEL_TIMEOUT_MS = 12000; // זמן מקסימלי לכל מודל
-const TOTAL_TIMEOUT_MS = 28000; // זמן מקסימלי לכל הניסיונות יחד, כדי שימות המשיח לא יוותר על השרת
+const TOTAL_TIMEOUT_MS = 20000; // זמן מקסימלי לשאלה הראשית לכל הניסיונות יחד
+const REPLY_DEADLINE_MS = 32000; // זמן מקסימלי לתשובה כולה, כולל חיפוש, כדי שימות המשיח לא יוותר
 
-const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen }
+const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen, phone, memory }
 const MAX_TURNS = 20;
 const CALL_TTL_MS = 30 * 60 * 1000;
 const MAX_REC_SECONDS = 60;
@@ -75,7 +106,7 @@ function toTts(text) {
     .replace(/(\d)\.(\d)/g, "$1 נקודה $2") // 3.5 -> שלוש נקודה חמש
     .replace(/(\d)\s*[-–—]\s*(\d)/g, "$1 עד $2") // 5-10 -> 5 עד 10
     .replace(/%/g, " אחוז")
-    .replace(/[*_#`>\[\]()"]/g, " ")
+    .replace(/[*_#`>\[\]()"\/\\]/g, " ")
     .replace(/[.!?;:]+/g, ",")
     .replace(/[-–—=&]/g, " ")
     .replace(/\s*\n+\s*/g, ", ")
@@ -96,9 +127,11 @@ function askToRecord(call, callId, text) {
   return `read=t-${toTts(text)}=rec,no,record,${REC_FOLDER},${name},no,no,no,1,${MAX_REC_SECONDS}`;
 }
 
+// ---------- ימות המשיח: הקלטות וקבצי זיכרון ----------
+
 async function downloadRecording(path) {
   const url = `${YEMOT_API}DownloadFile?token=${encodeURIComponent(YEMOT_TOKEN)}&path=${encodeURIComponent("ivr2:" + path)}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
   if (!res.ok) throw new Error(`הורדת ההקלטה נכשלה: ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
@@ -109,39 +142,61 @@ function deleteRecording(path) {
   fetch(url).catch((e) => console.error("מחיקת הקלטה נכשלה:", e.message));
 }
 
-async function askGemini(history, audio) {
-  const contents = [
-    ...history,
-    {
-      role: "user",
-      parts: [
-        { inlineData: { mimeType: "audio/wav", data: audio.toString("base64") } },
-        { text: "זו ההקלטה של המתקשר. ענה לפי ההנחיות." },
-      ],
-    },
-  ];
-  const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-    contents,
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          question: { type: "STRING" },
-          answer: { type: "STRING" },
-          end: { type: "BOOLEAN" },
-        },
-        required: ["question", "answer", "end"],
-      },
-    },
-  });
+function memoryPath(phone) {
+  return `ivr2:${REC_FOLDER.replace(/^\//, "")}/mem_${phone}.txt`;
+}
 
-  let data;
+// טעינת זיכרון של מתקשר. אם אין קובץ או שיש תקלה - מתחילים בלי זיכרון.
+async function loadMemory(phone) {
+  try {
+    const res = await fetch(`${YEMOT_API}GetTextFile`, {
+      method: "POST",
+      body: new URLSearchParams({ token: YEMOT_TOKEN, what: memoryPath(phone) }),
+      signal: AbortSignal.timeout(4000),
+    });
+    const data = await res.json();
+    if (data.responseStatus !== "OK" || !data.contents) return [];
+    const turns = JSON.parse(data.contents);
+    return Array.isArray(turns) ? turns.slice(-MEMORY_TURNS) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMemory(phone, turns) {
+  fetch(`${YEMOT_API}UploadTextFile`, {
+    method: "POST",
+    body: new URLSearchParams({
+      token: YEMOT_TOKEN,
+      what: memoryPath(phone),
+      contents: JSON.stringify(turns.slice(-MEMORY_TURNS)),
+    }),
+  })
+    .then((r) => r.json())
+    .then((d) => { if (d.responseStatus !== "OK") console.error("שמירת זיכרון נכשלה:", d.message); })
+    .catch((e) => console.error("שמירת זיכרון נכשלה:", e.message));
+}
+
+// מספר טלפון אמיתי בלבד (מספר חסוי לא נשמר)
+function cleanPhone(p) {
+  const digits = (p || "").replace(/\D/g, "");
+  return digits.length >= 9 ? digits : "";
+}
+
+function memoryText(turns) {
+  if (!turns.length) return "";
+  const lines = turns.map((t) => `${t.d || ""}: המתקשר שאל: ${t.q} | ענית: ${t.a}`);
+  return `\n\nשיחות קודמות עם המתקשר הזה (מהישנה לחדשה):\n${lines.join("\n")}`;
+}
+
+// ---------- Gemini ----------
+
+// שולח בקשה לרשימת מודלים לפי הסדר, עד שאחד מצליח. מחזיר את התשובה כ-JSON.
+async function callGemini(models, body, totalMs) {
   let lastError;
   let allBusy = true;
-  const deadline = Date.now() + TOTAL_TIMEOUT_MS;
-  for (const model of GEMINI_MODELS) {
+  const deadline = Date.now() + totalMs;
+  for (const model of models) {
     const timeLeft = deadline - Date.now();
     if (timeLeft < 3000) break; // לא נשאר מספיק זמן לנסות עוד מודל
     let res;
@@ -153,16 +208,14 @@ async function askGemini(history, audio) {
         signal: AbortSignal.timeout(Math.min(MODEL_TIMEOUT_MS, timeLeft)),
       });
     } catch (e) {
-      // תם הזמן או בעיית רשת - עוברים למודל הבא
       lastError = new Error(`Gemini ${model}: ${e.name === "TimeoutError" ? "תם הזמן" : e.message}`);
       allBusy = false;
       console.warn(`מודל ${model} לא ענה בזמן, מנסה את הבא`);
       continue;
     }
     if (res.ok) {
-      data = await res.json();
-      if (model !== GEMINI_MODEL) console.log(`נענה על ידי מודל חלופי: ${model}`);
-      break;
+      if (model !== models[0]) console.log(`נענה על ידי מודל חלופי: ${model}`);
+      return res.json();
     }
     const errText = (await res.text()).slice(0, 300);
     lastError = new Error(`Gemini ${model} ${res.status}: ${errText}`);
@@ -170,23 +223,125 @@ async function askGemini(history, audio) {
     if (res.status !== 429 && res.status !== 503) allBusy = false;
     console.warn(`מודל ${model} החזיר ${res.status}, מנסה את הבא`);
   }
-  if (!data) {
-    lastError.busy = allBusy; // כל המודלים עמוסים או במגבלת שימוש
-    throw lastError;
-  }
-  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+  lastError = lastError || new Error("Gemini: לא נשאר זמן");
+  lastError.busy = allBusy;
+  throw lastError;
+}
+
+function responseText(data) {
+  return data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "";
+}
+
+async function askGemini(history, audio, memory) {
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + memoryText(memory) }] },
+    contents: [
+      ...history,
+      {
+        role: "user",
+        parts: [
+          { inlineData: { mimeType: "audio/wav", data: audio.toString("base64") } },
+          { text: "זו ההקלטה של המתקשר. ענה לפי ההנחיות." },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          question: { type: "STRING" },
+          answer: { type: "STRING" },
+          end: { type: "BOOLEAN" },
+          action: { type: "STRING", enum: ["none", "bus_arrivals", "route_search"] },
+          stop_code: { type: "STRING" },
+          line: { type: "STRING" },
+          search_query: { type: "STRING" },
+        },
+        required: ["question", "answer", "end", "action"],
+      },
+    },
+  });
+
+  const data = await callGemini(GEMINI_MODELS, body, TOTAL_TIMEOUT_MS);
+  const text = responseText(data);
   if (!text) {
     const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason;
-    if (reason) return { question: "?", answer: "סליחה, על זה אני לא יכול לענות. אפשר לשאול משהו אחר" };
+    if (reason) return { question: "?", answer: "סליחה, על זה אני לא יכול לענות. אפשר לשאול משהו אחר", end: false, action: "none" };
     throw new Error("Gemini החזיר תשובה ריקה");
   }
-  const parsed = JSON.parse(text);
+  const p = JSON.parse(text);
   return {
-    question: (parsed.question || "").trim(),
-    answer: (parsed.answer || "").trim(),
-    end: parsed.end === true,
+    question: (p.question || "").trim(),
+    answer: (p.answer || "").trim(),
+    end: p.end === true,
+    action: p.action || "none",
+    stop_code: (p.stop_code || "").replace(/\D/g, ""),
+    line: (p.line || "").trim(),
+    search_query: (p.search_query || "").trim(),
   };
 }
+
+// תכנון מסלול: שאלה למודל עם חיפוש בגוגל
+async function searchRoute(query, msLeft) {
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SEARCH_PROMPT }] },
+    contents: [{ role: "user", parts: [{ text: query }] }],
+    tools: [{ google_search: {} }],
+  });
+  const data = await callGemini(SEARCH_MODELS, body, msLeft);
+  return responseText(data);
+}
+
+// ---------- זמני הגעה בזמן אמת ----------
+
+function minutesUntil(eta) {
+  const t = new Date(String(eta).replace(" ", "T")).getTime();
+  return Math.round((t - Date.now()) / 60000);
+}
+
+async function busArrivals(stopCode, line) {
+  const res = await fetch(`${BUS_API}${stopCode}`, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await res.json();
+  if (data.errors?.length) return `לא מצאתי תחנה מספר ${stopCode}, כדאי לבדוק את המספר על השלט בתחנה`;
+
+  // שמות תחנות כמו "ת.מרכזית תל אביב/הורדה" - מתאימים להקראה
+  const place = (s) => (s || "").replace(/ת\.\s*מרכזית/g, "תחנה מרכזית").replace(/\s*\/\s*/g, ", ");
+  const stopName = place(data.stop_info?.name?.HE);
+  const city = data.stop_info?.address?.city_multilingual?.HE || "";
+  let visits = (data.visits?.[stopCode] || [])
+    .map((v) => ({
+      line: v.line_name,
+      to: place(v.static_info?.route?.destination?.name?.HE),
+      min: minutesUntil(v.eta),
+    }))
+    .filter((v) => v.min >= 0);
+  if (line) visits = visits.filter((v) => v.line === line);
+  // הסרת כפילויות (אותו קו באותו זמן מופיע לפעמים פעמיים)
+  const seen = new Set();
+  visits = visits.filter((v) => {
+    const k = `${v.line}|${v.min}`;
+    return seen.has(k) ? false : seen.add(k);
+  });
+  visits.sort((a, b) => a.min - b.min);
+
+  const where = `בתחנה ${stopName}${city ? ` ב${city}` : ""}`;
+  if (!visits.length) {
+    return line
+      ? `${where}, קו ${line} לא צפוי להגיע בחצי השעה הקרובה`
+      : `${where}, לא צפויים אוטובוסים בחצי השעה הקרובה`;
+  }
+  const parts = visits.slice(0, 5).map((v) => {
+    const when = v.min === 0 ? "מגיע עכשיו" : v.min === 1 ? "בעוד דקה" : `בעוד ${v.min} דקות`;
+    return `קו ${v.line}${v.to ? ` לכיוון ${v.to}` : ""}, ${when}`;
+  });
+  return `${where}: ${parts.join(". ")}`;
+}
+
+// ---------- טיפול בשיחה ----------
 
 async function handle(params) {
   const callId = params.ApiCallId || "unknown";
@@ -198,46 +353,77 @@ async function handle(params) {
 
   let call = calls.get(callId);
   if (!call) {
-    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now() };
+    const phone = MEMORY_ENABLED ? cleanPhone(params.ApiPhone) : "";
+    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now(), phone, memory: [] };
     calls.set(callId, call);
-    return askToRecord(call, callId, GREETING);
+    if (phone) call.memory = await loadMemory(phone);
+    return askToRecord(call, callId, call.memory.length ? GREETING_BACK : GREETING);
   }
   call.lastSeen = Date.now();
 
   const path = call.pendingPath;
   if (!path) return askToRecord(call, callId, GREETING);
 
+  const started = Date.now();
   let result;
   try {
     const audio = await downloadRecording(path);
     deleteRecording(path);
-    result = await askGemini(call.history, audio);
+    result = await askGemini(call.history, audio, call.memory);
   } catch (err) {
     console.error(`[${callId}] שגיאה:`, err.message);
     return askToRecord(call, callId, err.busy ? BUSY_TEXT : ERROR_TEXT);
   }
 
-  if (!result.question || !result.answer) return askToRecord(call, callId, RETRY_PROMPT);
+  if (!result.question || (!result.answer && result.action === "none")) {
+    return askToRecord(call, callId, RETRY_PROMPT);
+  }
+  console.log(`[${callId}] שאל: ${result.question}`);
 
-  console.log(`[${callId}] ${params.ApiPhone || ""} שאל: ${result.question}`);
-  console.log(`[${callId}] ענה: ${result.answer}`);
+  // תחבורה ציבורית
+  let answer = result.answer;
+  try {
+    if (result.action === "bus_arrivals" && result.stop_code) {
+      console.log(`[${callId}] זמני הגעה: תחנה ${result.stop_code}${result.line ? ` קו ${result.line}` : ""}`);
+      answer = await busArrivals(result.stop_code, result.line);
+    } else if (result.action === "route_search" && result.search_query) {
+      console.log(`[${callId}] חיפוש מסלול: ${result.search_query}`);
+      const msLeft = REPLY_DEADLINE_MS - (Date.now() - started);
+      answer = (await searchRoute(result.search_query, msLeft)) || answer;
+    }
+  } catch (err) {
+    console.error(`[${callId}] שגיאה בתחבורה ציבורית:`, err.message);
+    answer = result.action === "bus_arrivals"
+      ? "סליחה, לא הצלחתי לקבל כרגע את זמני ההגעה, נסו שוב בעוד רגע"
+      : `${result.answer || "סליחה, לא הצלחתי לחפש כרגע את המסלול"}, כדאי לבדוק גם בכוכבית 8787`;
+  }
+  if (!answer) return askToRecord(call, callId, RETRY_PROMPT);
+  console.log(`[${callId}] ענה: ${answer}`);
 
   // ההיסטוריה נשמרת כטקסט (לא כהקלטות), כדי שהבקשות יישארו קטנות
   call.history.push(
     { role: "user", parts: [{ text: result.question }] },
-    { role: "model", parts: [{ text: JSON.stringify(result) }] },
+    { role: "model", parts: [{ text: JSON.stringify({ question: result.question, answer, end: result.end, action: "none" }) }] },
   );
   if (call.history.length > MAX_TURNS * 2) {
     call.history.splice(0, call.history.length - MAX_TURNS * 2);
   }
 
+  // זיכרון בין שיחות
+  if (call.phone) {
+    const d = new Date().toLocaleDateString("he-IL", { timeZone: "Asia/Jerusalem" });
+    call.memory.push({ d, q: result.question, a: answer.slice(0, 400) });
+    call.memory = call.memory.slice(-MEMORY_TURNS);
+    saveMemory(call.phone, call.memory);
+  }
+
   // המתקשר ביקש לסיים: מקריאים ברכת פרידה ומנתקים
   if (result.end) {
     calls.delete(callId);
-    return `id_list_message=t-${toTts(result.answer)}&go_to_folder=hangup`;
+    return `id_list_message=t-${toTts(answer)}&go_to_folder=hangup`;
   }
 
-  return askToRecord(call, callId, `${result.answer}, ${NEXT_PROMPT}`);
+  return askToRecord(call, callId, `${answer}, ${NEXT_PROMPT}`);
 }
 
 function readParams(req) {
@@ -269,7 +455,13 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(403);
     return res.end();
   }
-  const reply = await handle(params);
+  let reply;
+  try {
+    reply = await handle(params);
+  } catch (err) {
+    console.error("שגיאה לא צפויה:", err);
+    reply = `id_list_message=t-${toTts(ERROR_TEXT)}`;
+  }
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end(reply);
 });
