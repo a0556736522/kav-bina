@@ -190,6 +190,29 @@ function memoryText(turns) {
   return `\n\nשיחות קודמות עם המתקשר הזה (מהישנה לחדשה):\n${lines.join("\n")}`;
 }
 
+// ---------- תאריך ושעה ----------
+
+// היום, השעה והתאריך (לועזי ועברי) לפי שעון ישראל. בלי זה המודל מנחש איזה יום היום.
+// התאריך העברי מתחלף בשקיעה, ואין לנו זמן שקיעה מדויק: בשעות שבהן השקיעה אפשרית
+// (16:00 עד 21:00, קיץ וחורף) מוסרים את שני התאריכים, והמודל מסביר זאת למתקשר.
+function timeText(now = new Date()) {
+  const tz = "Asia/Jerusalem";
+  const [y, m, d] = now.toLocaleDateString("en-CA", { timeZone: tz }).split("-").map(Number);
+  const time = now.toLocaleTimeString("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit" });
+  const hour = Number(time.slice(0, 2));
+  const noon = (plusDays) => new Date(Date.UTC(y, m - 1, d + plusDays, 12));
+  const civil = noon(0).toLocaleDateString("he-IL", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  const hebrew = (plusDays) => noon(plusDays).toLocaleDateString("he-IL-u-ca-hebrew", { timeZone: "UTC", day: "numeric", month: "long", year: "numeric" });
+
+  let hebrewText;
+  if (hour < 16) hebrewText = `התאריך העברי: ${hebrew(0)}.`;
+  else if (hour >= 21) hebrewText = `התאריך העברי (אחרי השקיעה): ${hebrew(1)}.`;
+  else hebrewText = `התאריך העברי: עד השקיעה ${hebrew(0)}, ומהשקיעה ${hebrew(1)}. אינך יודע אם השקיעה כבר עברה, ולכן אם שואלים על התאריך העברי אמור את שניהם.`;
+
+  return `\n\nהזמן עכשיו בישראל: ${civil}, השעה ${time}. ${hebrewText}
+בכל שאלה על היום, התאריך או השעה הסתמך רק על הנתונים האלה, גם אם בשיחות קודמות נאמר אחרת.`;
+}
+
 // ---------- Gemini ----------
 
 // שולח בקשה לרשימת מודלים לפי הסדר, עד שאחד מצליח. מחזיר את התשובה כ-JSON.
@@ -235,7 +258,7 @@ function responseText(data) {
 
 async function askGemini(history, audio, memory) {
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + memoryText(memory) }] },
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + memoryText(memory) + timeText() }] },
     contents: [
       ...history,
       {
@@ -286,7 +309,7 @@ async function askGemini(history, audio, memory) {
 // תכנון מסלול: שאלה למודל עם חיפוש בגוגל
 async function searchRoute(query, msLeft) {
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SEARCH_PROMPT }] },
+    systemInstruction: { parts: [{ text: SEARCH_PROMPT + timeText() }] },
     contents: [{ role: "user", parts: [{ text: query }] }],
     tools: [{ google_search: {} }],
   });
