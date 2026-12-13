@@ -14,6 +14,7 @@
 // - זמני הגעה של אוטובוסים בזמן אמת לפי מספר תחנה (דרך curlbus.app).
 // - תכנון מסלול בתחבורה ציבורית בעזרת חיפוש בגוגל (gemini-3.5-flash-lite).
 // - חיפוש סרטונים ביוטיוב וסיכום מה שנאמר בהם. פעיל רק אם מוגדר YOUTUBE_API_KEY.
+// - השמעת שיעורים וניגונים מפודקאסטים שאושרו מראש (PODCASTS).
 //
 // בלי ספריות חיצוניות: צריך רק Node.js בגרסה 18 ומעלה.
 
@@ -41,6 +42,13 @@ const YOUTUBE_CHANNELS = (process.env.YOUTUBE_CHANNELS || "").split(",").map((c)
 const VIDEO_MODELS = (process.env.GEMINI_VIDEO_MODELS || "gemini-3.5-flash-lite,gemini-3.6-flash")
   .split(",").map((m) => m.trim()).filter(Boolean);
 const MAX_VIDEO_SECONDS = 30 * 60; // מסרטון ארוך יותר מסכמים רק את חצי השעה הראשונה
+// פודקאסטים שהקו משמיע: מספר הפודקאסט באתר של אפל או כתובת RSS, מופרדים בפסיק. לביטול: PODCASTS=no
+// ברירת המחדל: הללו - פודקאסט הניגונים של צמאה, וקול הלשון - תורה ויהדות
+const PODCASTS = (process.env.PODCASTS || "1619706397,1672008734").split(",").map((p) => p.trim()).filter((p) => p && p !== "no");
+const PART_SECONDS = 5 * 60; // אורך כל חלק שמועלה לימות המשיח
+const MAX_PARTS = 40; // עד כשלוש שעות מפרק אחד
+const PART_PREFIX = "pod_"; // תחילת השם של קובצי ההשמעה הזמניים
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // המגבלה של ימות המשיח להעלאה אחת
 const YEMOT_TOKEN = process.env.YEMOT_TOKEN || ""; // מפתח API מממשק חומת האש של ימות המשיח
 const REC_FOLDER = process.env.REC_FOLDER || "/99"; // תיקייה במערכת להקלטות זמניות ולקבצי זיכרון
 const SECRET = process.env.LINE_SECRET || ""; // אם מוגדר, ימות המשיח צריך לשלוח key=...
@@ -52,6 +60,7 @@ const YEMOT_API = process.env.YEMOT_API_URL || "https://www.call2all.co.il/ym/ap
 const GEMINI_API = process.env.GEMINI_API_URL || "https://generativelanguage.googleapis.com/v1beta/";
 const BUS_API = process.env.BUS_API_URL || "https://curlbus.app/";
 const YOUTUBE_API = process.env.YOUTUBE_API_URL || "https://www.googleapis.com/youtube/v3/";
+const ITUNES_API = process.env.ITUNES_API_URL || "https://itunes.apple.com/";
 
 // ההנחיות לבינה המלאכותית - אפשר לשנות לפי הצורך
 const SYSTEM_PROMPT = `אתה עוזר קולי בשם "קו הבינה", שעונה בטלפון למתקשרים מטלפון כשר.
@@ -120,6 +129,15 @@ const VIDEO_WAIT_TEXT = "הסיכום עדיין בהכנה, חכו כמה שנ�
 const NO_VIDEOS_TEXT = "קודם צריך לחפש סרטון, אמרו למשל, חפש ביוטיוב שיעור על פרשת השבוע";
 const WHICH_VIDEO_TEXT = "לא הבנתי איזה סרטון, אמרו את המספר שלו ברשימה";
 const CHOOSE_VIDEO_PROMPT = "אמרו את מספר הסרטון, אחרי הצליל";
+const CHOOSE_EPISODE_PROMPT = "אמרו את מספר הפרק, אחרי הצליל";
+const NO_EPISODES_TEXT = "קודם צריך לבחור פרק, אמרו למשל, תשמיע ניגון, או תשמיע שיעור על פרשת השבוע";
+const WHICH_EPISODE_TEXT = "לא הבנתי איזה פרק, אמרו את המספר שלו ברשימה";
+const PODCASTS_OFF_TEXT = "אין לי כרגע פרקים להשמיע, אפשר לנסות שוב מאוחר יותר";
+const PLAY_KEYS_TEXT = "להפסקה הקישו 1, לדילוג קדימה 6, לחזרה אחורה 4";
+const PLAY_WAIT_TEXT = "הפרק בהכנה, עוד כמה שניות";
+const PLAY_END_TEXT = "הפרק הסתיים";
+const PLAY_STOPPED_TEXT = "ההשמעה הופסקה";
+const PLAY_FAILED_TEXT = "סליחה, לא הצלחתי להשמיע את הפרק, אפשר לבחור פרק אחר";
 const BUSY_TEXT = "סליחה, הקו עמוס כרגע, נסו שוב בעוד כמה דקות";
 const MAX_ANSWER_CHARS = 1500; // הגבלת אורך התשובה המוקראת
 const MODEL_TIMEOUT_MS = 12000; // זמן מקסימלי לכל מודל
@@ -127,15 +145,22 @@ const TOTAL_TIMEOUT_MS = 20000; // זמן מקסימלי לשאלה הראשית
 const REPLY_DEADLINE_MS = 32000; // זמן מקסימלי לתשובה כולה, כולל חיפוש, כדי שימות המשיח לא יוותר
 const VIDEO_REPLY_MS = 25000; // כמה המתקשר מחכה לסיכום סרטון. אם לא הספיק, ההכנה ממשיכה ברקע
 const VIDEO_TIMEOUT_MS = 90000; // זמן מקסימלי להכנת סיכום ברקע
+const PLAY_WAIT_MS = 8000; // כמה שקט עד שאומרים למתקשר שהפרק בהכנה
+const MAX_PLAY_WAITS = 10; // אחרי כל כך הרבה הודעות המתנה מוותרים
 
-const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen, phone, memory }
+const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen, phone, memory, ... }
 const MAX_TURNS = 20;
 const CALL_TTL_MS = 30 * 60 * 1000;
+const PLAY_TTL_MS = 4 * 60 * 60 * 1000; // שיחה שמשמיעה פרק ארוך לא פונה לשרת עד שהחלק נגמר
 const MAX_REC_SECONDS = 60;
 
 setInterval(() => {
   const now = Date.now();
-  for (const [id, c] of calls) if (now - c.lastSeen > CALL_TTL_MS) calls.delete(id);
+  for (const [id, c] of calls) {
+    if (now - c.lastSeen <= (c.play ? PLAY_TTL_MS : CALL_TTL_MS)) continue;
+    stopPlay(c);
+    calls.delete(id);
+  }
 }, 60 * 1000).unref();
 
 // ימות המשיח משתמש בתווים . - & = , כמפרידים - מנקים אותם מהטקסט המוקרא
@@ -178,10 +203,12 @@ async function downloadRecording(path) {
   return Buffer.from(await res.arrayBuffer());
 }
 
-// מחיקת ההקלטה מהמערכת אחרי השימוש (לא קריטי אם נכשל)
-function deleteRecording(path) {
-  const url = `${YEMOT_API}FileAction?token=${encodeURIComponent(YEMOT_TOKEN)}&action=delete&what0=${encodeURIComponent("ivr2:" + path)}`;
-  fetch(url).catch((e) => console.error("מחיקת הקלטה נכשלה:", e.message));
+// מחיקת קבצים מהמערכת אחרי השימוש (לא קריטי אם נכשל)
+function deleteFiles(paths) {
+  if (!paths.length) return;
+  const what = paths.map((path, i) => `&what${i}=${encodeURIComponent("ivr2:" + path)}`).join("");
+  fetch(`${YEMOT_API}FileAction?token=${encodeURIComponent(YEMOT_TOKEN)}&action=delete${what}`)
+    .catch((e) => console.error("מחיקת קבצים נכשלה:", e.message));
 }
 
 function memoryPath(phone) {
@@ -405,7 +432,7 @@ function responseText(data) {
 
 async function askGemini(history, audio, memory) {
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + (YOUTUBE_API_KEY ? YOUTUBE_PROMPT : "") + memoryText(memory) + timeText() + parashaText() }] },
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + (YOUTUBE_API_KEY ? YOUTUBE_PROMPT : "") + podcastPrompt() + memoryText(memory) + timeText() + parashaText() }] },
     contents: [
       ...history,
       {
@@ -424,12 +451,14 @@ async function askGemini(history, audio, memory) {
           question: { type: "STRING" },
           answer: { type: "STRING" },
           end: { type: "BOOLEAN" },
-          action: { type: "STRING", enum: ["none", "bus_arrivals", "route_search", "youtube_search", "youtube_summary"] },
+          action: { type: "STRING", enum: ["none", "bus_arrivals", "route_search", "youtube_search", "youtube_summary", "podcast_search", "podcast_play"] },
           stop_code: { type: "STRING" },
           line: { type: "STRING" },
           search_query: { type: "STRING" },
           video_number: { type: "INTEGER" },
           video_question: { type: "STRING" },
+          podcast_number: { type: "INTEGER" },
+          episode_number: { type: "INTEGER" },
         },
         required: ["question", "answer", "end", "action"],
       },
@@ -454,6 +483,8 @@ async function askGemini(history, audio, memory) {
     search_query: (p.search_query || "").trim(),
     video_number: Number(p.video_number) || 0,
     video_question: (p.video_question || "").trim(),
+    podcast_number: Number(p.podcast_number) || 0,
+    episode_number: Number(p.episode_number) || 0,
   };
 }
 
@@ -588,6 +619,419 @@ async function videoSummary(call, number, question, msLeft) {
   return done.text;
 }
 
+// ---------- פודקאסטים ----------
+// הקו משמיע רק פודקאסטים שברשימה PODCASTS. השרת מוריד את קובץ השמע שהמפרסם עצמו מפיץ,
+// מעלה אותו לימות המשיח בחלקים של כמה דקות (ההשמעה מתחילה כבר אחרי החלק הראשון,
+// ואפשר לדלג בין החלקים), ומוחק את החלקים כשההשמעה נגמרת.
+
+let podcasts = []; // { source, name, type, episodes: [{ title, url, seconds, date, titleWords, aboutWords }] }
+let podcastsLoadedAt = 0;
+
+function decodeXml(text) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+  return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&(?:#x([0-9a-f]+)|#(\d+)|(\w+));/gi, (all, hex, dec, name) => {
+    if (name) return named[name.toLowerCase()] ?? all;
+    const code = parseInt(hex || dec, hex ? 16 : 10);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+  });
+}
+
+function xmlTag(xml, name) {
+  const m = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i").exec(xml);
+  return m ? decodeXml(m[1]).trim() : "";
+}
+
+function xmlAttribute(tag, name) {
+  const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(tag);
+  return m ? decodeXml(m[1] ?? m[2]).trim() : "";
+}
+
+// "1:02:03", "62:03" או "3723" -> שניות
+function clockSeconds(text) {
+  return /^\d[\d:.]*$/.test(text) ? Math.round(text.split(":").reduce((sum, n) => sum * 60 + Number(n), 0)) || 0 : 0;
+}
+
+// מילים להשוואה: בלי ניקוד, גרשיים וסימנים
+function searchWords(text) {
+  return text.replace(/[\p{M}'"׳״]/gu, "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+function parseFeed(xml) {
+  const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
+  const head = xml.slice(0, Math.max(xml.search(/<item[\s>]/i), 0)).replace(/<image[\s>][\s\S]*?<\/image>/gi, ""); // גם לתמונה יש כותרת
+  let type = "";
+  const episodes = [];
+  for (const item of items) {
+    const enclosure = /<enclosure\s[^>]*>/i.exec(item)?.[0] || "";
+    const url = xmlAttribute(enclosure, "url");
+    const fileType = xmlAttribute(enclosure, "type");
+    const title = xmlTag(item, "title");
+    if (!/^https?:\/\//i.test(url) || /^video/i.test(fileType) || !cleanTitle(title)) continue;
+    const isMp3 = /mpeg|mp3/i.test(fileType) || /\.mp3(\?|$)/i.test(url);
+    if (!isMp3 && Number(xmlAttribute(enclosure, "length")) > MAX_UPLOAD_BYTES) continue; // רק MP3 אפשר להעלות בחלקים
+    type = type || fileType;
+    const about = (xmlTag(item, "description") || xmlTag(item, "itunes:summary")).replace(/<[^>]*>/g, " ").slice(0, 400);
+    episodes.push({
+      title: cleanTitle(title),
+      url,
+      seconds: clockSeconds(xmlTag(item, "itunes:duration")),
+      date: Date.parse(xmlTag(item, "pubDate")) || 0,
+      titleWords: searchWords(title),
+      aboutWords: searchWords(about),
+    });
+  }
+  episodes.sort((a, b) => b.date - a.date);
+  return { name: cleanTitle(xmlTag(head, "title")), type, episodes };
+}
+
+// מקור הוא כתובת RSS, או המספר של הפודקאסט באתר של אפל (משם לוקחים את כתובת ה-RSS)
+async function loadPodcast(source) {
+  let url = source;
+  if (/^\d+$/.test(source)) {
+    const res = await fetch(`${ITUNES_API}lookup?id=${source}`, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`איתור הכתובת נכשל: ${res.status}`);
+    url = (await res.json()).results?.[0]?.feedUrl;
+    if (!url) throw new Error("לא נמצאה כתובת RSS");
+  }
+  const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`הורדת רשימת הפרקים נכשלה: ${res.status}`);
+  const podcast = parseFeed(await res.text());
+  if (!podcast.episodes.length) throw new Error("לא נמצאו פרקים להשמעה");
+  return { source, ...podcast };
+}
+
+async function loadPodcasts() {
+  podcastsLoadedAt = Date.now();
+  const results = await Promise.allSettled(PODCASTS.map(loadPodcast));
+  podcasts = results.map(({ value, reason }, i) => {
+    if (value) {
+      console.log(`פודקאסט: ${value.name} (${value.episodes.length} פרקים, האחרון: ${value.episodes[0].title}, סוג קובץ: ${value.type || "לא ידוע"})`);
+      return value;
+    }
+    console.error(`פודקאסט ${PODCASTS[i]} לא נטען: ${reason.message}`);
+    return podcasts.find((p) => p.source === PODCASTS[i]); // ממשיכים עם הרשימה הקודמת, אם יש
+  }).filter(Boolean);
+}
+
+function podcastPrompt() {
+  if (!podcasts.length) return "";
+  return `
+
+השמעת שיעורים וניגונים (גם דרך השדה action). הקו יכול להשמיע רק מהפודקאסטים האלה:
+${podcasts.map((p, i) => `${i + 1}. ${p.name}`).join("\n")}
+- "podcast_search": המתקשר מבקש לשמוע שיעור, ניגון, שיר או פודקאסט, ולא הזכיר יוטיוב. מלא podcast_number - המספר
+  ברשימה הזו שמתאים לבקשה, או 0 אם לא ברור; ו-search_query - רק שם הרב, המבצע, הנושא או שם הניגון, בלי מילים כמו
+  "תשמיע" או "שיעור". אם לא ביקש משהו מסוים, השאר את search_query ריק. הקו יקריא לו עד שלושה פרקים ממוספרים.
+  אם הוא רוצה פרקים נוספים מאותו סוג ("יש עוד?"), החזר שוב את אותה פעולה עם אותם ערכים בדיוק.
+- "podcast_play": המתקשר בחר פרק מרשימת הפרקים האחרונה בשיחה הזו. מלא episode_number - מספר הפרק ברשימה.
+- אם ביקש להשמיע דווקא מיוטיוב: action "none", והסבר שמיוטיוב אי אפשר להשמיע, אבל אפשר להשמיע שיעור או ניגון מהפודקאסטים.`;
+}
+
+// מילים שלא עוזרות לבחור פרק
+const COMMON_WORDS = new Set(("תשמיע השמע לשמוע אפשר רוצה פודקאסט פרק פרקים שיעור שיעורים דרשה שיר שירים ניגון ניגונים ניגוני מוזיקה " +
+  "הרב רב רבי רבנו הגאון שליטא זצל של את על עם לי חדש האחרון פרשת פרשה השבוע").split(" "));
+
+// הבדל של אות אחת לכל היותר: "זילברשטיין" ו"זילברשטין"
+function almostEqual(a, b) {
+  const longer = Math.max(a.length, b.length);
+  const shorter = Math.min(a.length, b.length);
+  let start = 0;
+  while (start < shorter && a[start] === b[start]) start++;
+  let end = 0;
+  while (end < shorter - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  return longer - start - end <= 1;
+}
+
+function sameWord(asked, word) {
+  const bare = (w) => w.replace(/^[ובלכמשה](?=.{3})/u, ""); // "לחנוכה" -> "חנוכה"
+  return asked === word || asked === bare(word) || bare(asked) === word ||
+    (asked.length >= 5 && word.length >= 5 && almostEqual(asked, word));
+}
+
+// עד שלושה פרקים: קודם אלה שמתאימים ליותר מילים, ואחר כך החדשים. found = האם נמצאה התאמה למילים
+function findEpisodes(query, podcastNumber, offered) {
+  const words = searchWords(query).filter((w) => !COMMON_WORDS.has(w));
+  const all = podcasts.flatMap((p) => p.episodes);
+  const chosen = podcasts[podcastNumber - 1]?.episodes || all;
+  const search = (episodes) => episodes
+    .map((episode) => ({
+      episode,
+      score: words.reduce((sum, w) => sum + (episode.titleWords.some((t) => sameWord(w, t)) ? 3 : episode.aboutWords.some((t) => sameWord(w, t)) ? 1 : 0), 0),
+    }))
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score || b.episode.date - a.episode.date)
+    .map(({ episode }) => episode);
+
+  let matches = words.length ? search(chosen) : [];
+  if (words.length && !matches.length && chosen !== all) matches = search(all);
+  const list = matches.length ? matches : [...chosen].sort((a, b) => b.date - a.date);
+  return { found: !words.length || matches.length > 0, episodes: list.filter((e) => !offered.includes(e.url)).slice(0, 3) };
+}
+
+function episodeListText(episodes, found) {
+  const count = episodes.length === 1 ? "פרק אחד" : episodes.length === 2 ? "שני פרקים" : "שלושה פרקים";
+  const intro = found ? `מצאתי ${count}` : `לא מצאתי פרק כזה, אבל יש ${count} אחרים`;
+  return `${intro}. ${episodes.map((e, i) => `מספר ${i + 1}: ${e.title}${e.seconds ? `, באורך ${durationText(e.seconds)}` : ""}`).join(". ")}`;
+}
+
+// חיפוש פרקים. אותה בקשה פעם נוספת ("יש עוד?") מחזירה את הפרקים הבאים
+function podcastSearch(call, query, podcastNumber) {
+  const key = `${podcastNumber}|${searchWords(query).join(" ")}`;
+  if (call.episodeSearch !== key) call.offered = [];
+  call.episodeSearch = key;
+  const { found, episodes } = findEpisodes(query, podcastNumber, call.offered);
+  if (!episodes.length) return "";
+  call.episodes = episodes;
+  call.offered.push(...episodes.map((e) => e.url));
+  return episodeListText(episodes, found);
+}
+
+// קורא כותרת של מסגרת MP3: כמה בתים וכמה שניות יש בה. אם זו לא מסגרת - null
+const MP3_KBPS = {
+  3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+  2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+};
+const MP3_HZ = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+
+function mp3Frame(buf, pos) {
+  if (buf[pos] !== 0xff || (buf[pos + 1] & 0xe6) !== 0xe2) return null; // סימן פתיחה, ושכבה 3
+  const version = (buf[pos + 1] >> 3) & 3;
+  const kbps = MP3_KBPS[version === 0 ? 2 : version]?.[buf[pos + 2] >> 4];
+  const hz = MP3_HZ[version]?.[(buf[pos + 2] >> 2) & 3];
+  if (!kbps || !hz) return null;
+  const samples = version === 3 ? 1152 : 576;
+  return { bytes: Math.floor((samples * kbps * 125) / hz) + ((buf[pos + 2] >> 1) & 1), seconds: samples / hz };
+}
+
+// חותך MP3 לחלקים של PART_SECONDS בדיוק בגבול בין מסגרות, כך שכל חלק הוא קובץ תקין
+async function* mp3Parts(chunks) {
+  let buf = Buffer.alloc(0);
+  let skip = 0; // כמה בתים נשאר לדלג (תגית ID3, שיש בה לפעמים תמונה גדולה)
+  let synced = false;
+  let frames = [];
+  let seconds = 0;
+  for await (const chunk of chunks) {
+    buf = Buffer.concat([buf, chunk]);
+    let pos = 0;
+    for (;;) {
+      if (skip) {
+        const step = Math.min(skip, buf.length - pos);
+        pos += step;
+        skip -= step;
+      }
+      if (skip || pos + 10 > buf.length) break;
+      if (buf[pos] === 0x49 && buf[pos + 1] === 0x44 && buf[pos + 2] === 0x33) { // "ID3"
+        skip = 10 + (buf[pos + 6] << 21) + (buf[pos + 7] << 14) + (buf[pos + 8] << 7) + buf[pos + 9];
+        continue;
+      }
+      const frame = mp3Frame(buf, pos);
+      const end = pos + (frame?.bytes || 0);
+      if (frame && end + 4 > buf.length) break; // צריך עוד נתונים
+      if (!frame || (!synced && !mp3Frame(buf, end))) {
+        synced = false;
+        pos++;
+        continue;
+      }
+      synced = true;
+      // המסגרת הראשונה יכולה להיות רק תיאור של הקובץ המלא, והיא מטעה כשמעלים חלק ממנו
+      if (seconds || !/Xing|Info|VBRI/.test(buf.toString("latin1", pos, pos + 48))) {
+        frames.push(buf.subarray(pos, end));
+        seconds += frame.seconds;
+      }
+      pos = end;
+      if (seconds >= PART_SECONDS) {
+        yield { data: Buffer.concat(frames), ext: "mp3", seconds };
+        frames = [];
+        seconds = 0;
+      }
+    }
+    buf = buf.subarray(pos);
+  }
+  if (seconds) yield { data: Buffer.concat(frames), ext: "mp3", seconds };
+}
+
+// MP3 נחתך לחלקים. סוגי קבצים אחרים אי אפשר לחתוך כך, ולכן הם עולים שלמים
+async function* audioParts(body, episode) {
+  const reader = body[Symbol.asyncIterator]();
+  let head = Buffer.alloc(0);
+  while (head.length < 12) {
+    const { done, value } = await reader.next();
+    if (done) throw new Error("הקובץ ריק");
+    head = Buffer.concat([head, value]);
+  }
+  const chunks = (async function* () {
+    yield head;
+    yield* reader;
+  })();
+  const start = head.toString("latin1", 0, 12);
+  const ext = start.startsWith("OggS") ? "ogg" : start.startsWith("RIFF") ? "wav" : start.includes("ftyp") ? "m4a" : "";
+  if (!ext) return yield* mp3Parts(chunks);
+  const all = [];
+  let size = 0;
+  for await (const chunk of chunks) {
+    all.push(chunk);
+    size += chunk.length;
+    if (size > MAX_UPLOAD_BYTES) throw new Error("הקובץ גדול מדי להעלאה");
+  }
+  yield { data: Buffer.concat(all), ext, seconds: episode.seconds };
+}
+
+// מעלה חלק לימות המשיח, שממיר אותו בעצמו לקובץ טלפוני
+async function uploadAudio(part, path) {
+  const form = new FormData();
+  form.append("token", YEMOT_TOKEN);
+  form.append("path", `ivr2:${path.replace(/^\//, "")}`);
+  form.append("convertAudio", "1");
+  form.append("file", new Blob([part.data]), `audio.${part.ext}`);
+  const res = await fetch(`${YEMOT_API}UploadFile`, { method: "POST", body: form, signal: AbortSignal.timeout(60000) });
+  const data = await res.json();
+  if (data.responseStatus !== "OK" || data.success === false) throw new Error(`ההעלאה לימות המשיח נכשלה: ${data.message || res.status}`);
+}
+
+// מוריד את הפרק ומעלה אותו חלק אחרי חלק. רץ ברקע בזמן שהמתקשר כבר מאזין
+async function preparePlay(play) {
+  const res = await fetch(play.episode.url, { signal: play.abort.signal });
+  if (!res.ok) throw new Error(`הורדת הפרק נכשלה: ${res.status}`);
+  const name = `${PART_PREFIX}${Math.floor(Date.now() / 1000)}_${Math.random().toString(36).slice(2, 8)}`;
+  for await (const part of audioParts(res.body, play.episode)) {
+    const path = `${REC_FOLDER}/${name}_${play.parts.length + 1}.wav`;
+    await uploadAudio(part, path).catch((err) => {
+      console.warn(`${err.message}, מנסה שוב`);
+      return uploadAudio(part, path);
+    });
+    if (play.stopped) return deleteFiles([path]); // המתקשר כבר הפסיק
+    play.parts.push({ path, seconds: part.seconds });
+    play.wake();
+    if (play.parts.length >= MAX_PARTS) return;
+  }
+  if (!play.parts.length) throw new Error("לא נמצא שמע בקובץ");
+}
+
+function startPlay(call, episode) {
+  const play = {
+    episode,
+    parts: [], // החלקים שכבר הועלו: { path, seconds }
+    index: 0, // החלק שמושמע עכשיו
+    current: null, // החלק שנשלח להשמעה, או null כשהמתקשר שומע הודעת המתנה
+    sentAt: 0,
+    waits: 0,
+    introduced: false,
+    done: false,
+    failed: false,
+    stopped: false,
+    abort: new AbortController(),
+    wake: () => {},
+  };
+  call.play = play;
+  preparePlay(play)
+    .catch((err) => {
+      if (play.stopped) return;
+      play.failed = true;
+      console.error(`הכנת הפרק נכשלה: ${err.message}`);
+    })
+    .then(() => {
+      play.done = true;
+      play.wake();
+    });
+}
+
+function stopPlay(call) {
+  const { play } = call;
+  if (!play) return;
+  call.play = null;
+  play.stopped = true;
+  play.abort.abort();
+  play.wake();
+  deleteFiles(play.parts.map((p) => p.path));
+}
+
+// ממתין עד שהחלק שצריך להשמיע מוכן, אבל לא יותר מ-ms
+async function waitForPart(play, ms) {
+  const deadline = Date.now() + ms;
+  while (!play.parts[play.index] && !play.done && !play.stopped && Date.now() < deadline) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, deadline - Date.now());
+      play.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+}
+
+// משמיע ומחכה שנייה למקש. כל מקש עוצר את ההשמעה, וכשלא הוקש כלום ימות המשיח שולח None.
+// שדות ההקשה: שם פרמטר, no = לשאול מחדש, מקסימום ומינימום ספרות, שניות המתנה, No = לא להקריא את ההקשה,
+// no,no = לא לחסום כוכבית ואפס, החלפת תווים, מקשים מותרים, פעם אחת, Ok = מותר לא להקיש, None, מקלדת, no = בלי אישור
+function playAndListen(play, message) {
+  play.sentAt = Date.now();
+  return `read=${message}=${playKey(play)},no,1,1,1,No,no,no,,,1,Ok,None,,no`;
+}
+
+// ימות המשיח צובר את כל הפרמטרים של השיחה, ולכן לכל הקשה צריך שם חדש
+function playKey(play) {
+  return `key${play.sentAt}`;
+}
+
+async function playNext(call, callId) {
+  const { play } = call;
+  await waitForPart(play, PLAY_WAIT_MS);
+  if (play.stopped) return "noop=stopped";
+  const part = play.parts[play.index];
+  if (part) {
+    const intro = play.introduced ? "" : `t-${toTts(`${play.episode.title}, ${PLAY_KEYS_TEXT}`)}.`;
+    play.introduced = true;
+    play.current = part;
+    play.waits = 0;
+    return playAndListen(play, `${intro}f-${part.path.replace(/\.wav$/, "")}`);
+  }
+  if (!play.done && play.waits < MAX_PLAY_WAITS) {
+    play.current = null;
+    play.waits += 1;
+    return playAndListen(play, `t-${toTts(PLAY_WAIT_TEXT)}`);
+  }
+  console.log(`[${callId}] ההשמעה הסתיימה אחרי ${play.index} חלקים`);
+  const text = play.done && !play.failed ? PLAY_END_TEXT : PLAY_FAILED_TEXT;
+  stopPlay(call);
+  return askToRecord(call, callId, `${text}, ${NEXT_PROMPT}`);
+}
+
+// ימות המשיח חזר אחרי השמעה של חלק: או שהוא נגמר, או שהמתקשר הקיש
+async function continuePlay(call, callId, params) {
+  const { play } = call;
+  const key = (params[playKey(play)] || "").replace(/\D/g, "");
+  const heard = Math.round((Date.now() - play.sentAt) / 1000);
+  const { current } = play;
+  if (current && key === "6") {
+    play.index += 1;
+  } else if (current && key === "4") {
+    if (heard < 20 && play.index > 0) play.index -= 1; // בתחילת חלק חוזרים לקודם, ובהמשכו לתחילתו
+  } else if (key || (current && heard < current.seconds / 2)) {
+    // מקש אחר, סולמית (מגיעה בלי ספרה, הרבה לפני סוף החלק), או שהקובץ לא הושמע
+    console.log(`[${callId}] ההשמעה נעצרה: ${key ? `מקש ${key}` : "בלי מקש"}, אחרי ${heard} שניות בחלק ${play.index + 1}`);
+    stopPlay(call);
+    return askToRecord(call, callId, `${PLAY_STOPPED_TEXT}, ${NEXT_PROMPT}`);
+  } else if (current) {
+    play.index += 1;
+  }
+  return playNext(call, callId);
+}
+
+// אם השרת הופעל מחדש באמצע השמעה, החלקים נשארים במערכת. מוחקים את אלה שכבר ישנים
+async function deleteLeftovers() {
+  try {
+    const url = `${YEMOT_API}GetIVR2Dir?token=${encodeURIComponent(YEMOT_TOKEN)}&path=${encodeURIComponent(`ivr2:${REC_FOLDER.replace(/^\//, "")}`)}`;
+    const data = await (await fetch(url, { signal: AbortSignal.timeout(15000) })).json();
+    const old = (data.files || []).map((f) => f.name).filter((name) => {
+      const madeAt = Number(new RegExp(`^${PART_PREFIX}(\\d+)_`).exec(name)?.[1]) * 1000;
+      return Date.now() - madeAt > PLAY_TTL_MS;
+    });
+    if (old.length) console.log(`מוחק ${old.length} קובצי השמעה ישנים`);
+    deleteFiles(old.map((name) => `${REC_FOLDER}/${name}`));
+  } catch (err) {
+    console.error("בדיקת קבצים ישנים נכשלה:", err.message);
+  }
+}
+
 // ---------- זמני הגעה בזמן אמת ----------
 
 function minutesUntil(eta) {
@@ -642,6 +1086,7 @@ async function handle(params) {
   const callId = params.ApiCallId || "unknown";
 
   if (params.hangup === "yes") {
+    if (calls.has(callId)) stopPlay(calls.get(callId));
     calls.delete(callId);
     return "noop=hangup";
   }
@@ -649,12 +1094,13 @@ async function handle(params) {
   let call = calls.get(callId);
   if (!call) {
     const phone = MEMORY_ENABLED ? cleanPhone(params.ApiPhone) : "";
-    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now(), phone, memory: [], videos: [], videoNumber: 0, summary: null };
+    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now(), phone, memory: [], videos: [], videoNumber: 0, summary: null, episodes: [], episodeSearch: "", offered: [], play: null };
     calls.set(callId, call);
     if (phone) call.memory = await loadMemory(phone);
     return askToRecord(call, callId, call.memory.length ? GREETING_BACK : GREETING);
   }
   call.lastSeen = Date.now();
+  if (call.play) return continuePlay(call, callId, params);
 
   const path = call.pendingPath;
   if (!path) return askToRecord(call, callId, GREETING);
@@ -663,7 +1109,7 @@ async function handle(params) {
   let result;
   try {
     const audio = await downloadRecording(path);
-    deleteRecording(path);
+    deleteFiles([path]);
     result = await askGemini(call.history, audio, call.memory);
   } catch (err) {
     console.error(`[${callId}] שגיאה:`, err.message);
@@ -675,7 +1121,7 @@ async function handle(params) {
   }
   console.log(`[${callId}] שאל: ${result.question}`);
 
-  // תחבורה ציבורית ויוטיוב
+  // תחבורה ציבורית, יוטיוב ופודקאסטים
   let answer = result.answer;
   let nextPrompt = NEXT_PROMPT;
   try {
@@ -706,6 +1152,20 @@ async function handle(params) {
     } else if (result.action === "youtube_summary") {
       console.log(`[${callId}] סיכום סרטון: ${result.video_number || call.videoNumber}`);
       answer = await videoSummary(call, result.video_number, result.video_question, VIDEO_REPLY_MS - (Date.now() - started));
+    } else if (result.action === "podcast_search") {
+      const query = namedParasha(result.search_query);
+      console.log(`[${callId}] חיפוש פרקים: ${query || "החדשים"} (פודקאסט ${result.podcast_number || "כלשהו"})`);
+      answer = podcastSearch(call, query, result.podcast_number);
+      if (answer) nextPrompt = CHOOSE_EPISODE_PROMPT;
+      else answer = podcasts.length ? "אין לי פרקים נוספים מהסוג הזה, אפשר לבקש נושא אחר" : PODCASTS_OFF_TEXT;
+    } else if (result.action === "podcast_play") {
+      const episode = call.episodes[(result.episode_number || (call.episodes.length === 1 ? 1 : 0)) - 1];
+      if (episode) {
+        startPlay(call, episode);
+        answer = `משמיע את ${episode.title}`;
+      } else {
+        answer = call.episodes.length ? WHICH_EPISODE_TEXT : NO_EPISODES_TEXT;
+      }
     }
   } catch (err) {
     console.error(`[${callId}] שגיאה ב-${result.action}:`, err.message);
@@ -735,6 +1195,8 @@ async function handle(params) {
     call.memory = call.memory.slice(-MEMORY_TURNS);
     saveMemory(call.phone, call.memory);
   }
+
+  if (call.play) return playNext(call, callId);
 
   // המתקשר ביקש לסיים: מקריאים ברכת פרידה ומנתקים
   if (result.end) {
@@ -789,6 +1251,16 @@ if (!GEMINI_API_KEY) console.warn("אזהרה: GEMINI_API_KEY לא מוגדר");
 if (!YEMOT_TOKEN) console.warn("אזהרה: YEMOT_TOKEN לא מוגדר");
 console.log(`פרשת השבוע: ${weekParasha()?.name || "החישוב לא הצליח"}`);
 console.log(YOUTUBE_API_KEY ? `יוטיוב: פעיל (${YOUTUBE_CHANNELS.length ? `${YOUTUBE_CHANNELS.length} ערוצים מאושרים` : "כל הערוצים"})` : "יוטיוב: כבוי (YOUTUBE_API_KEY לא מוגדר)");
+if (PODCASTS.length) {
+  loadPodcasts();
+  deleteLeftovers();
+  // רענון רשימת הפרקים פעם בשעה, וכל עשר דקות אם פודקאסט לא נטען
+  setInterval(() => {
+    if (podcasts.length < PODCASTS.length || Date.now() - podcastsLoadedAt > 55 * 60 * 1000) loadPodcasts();
+  }, 10 * 60 * 1000).unref();
+} else {
+  console.log("פודקאסטים: כבוי");
+}
 
 server.listen(PORT, () => {
   console.log(`קו הבינה (Gemini) פועל על פורט ${PORT}, כתובת: /yemot`);
