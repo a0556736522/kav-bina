@@ -12,8 +12,7 @@
 // - זיכרון בין שיחות: השאלות והתשובות האחרונות של כל מספר טלפון נשמרות
 //   כקובץ טקסט במערכת ימות המשיח עצמה, ונטענות כשהמתקשר חוזר.
 // - זמני הגעה של אוטובוסים בזמן אמת לפי מספר תחנה (דרך curlbus.app).
-// - תכנון מסלול בתחבורה ציבורית בעזרת חיפוש בגוגל (gemini-2.5-flash-lite,
-//   שמציע חיפוש בחינם עד 500 פעמים ביום).
+// - תכנון מסלול בתחבורה ציבורית בעזרת חיפוש בגוגל (gemini-3.5-flash-lite).
 //
 // בלי ספריות חיצוניות: צריך רק Node.js בגרסה 18 ומעלה.
 
@@ -21,14 +20,15 @@ import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash"; // הכי מהיר בבדיקות (כ-3 שניות)
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"; // ענה תוך כשנייה כש-3.6-flash לא ענה בזמן
 // מודלים חלופיים: אם המודל הראשי עמוס (503) או לא זמין, מנסים את הבא ברשימה
 const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS ||
-  "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite")
+  "gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash")
   .split(",").map((m) => m.trim()).filter(Boolean);
 const GEMINI_MODELS = [GEMINI_MODEL, ...GEMINI_FALLBACKS.filter((m) => m !== GEMINI_MODEL)];
-// מודל לחיפוש בגוגל: במודלים החדשים החיפוש לא כלול בחבילה החינמית, ב-2.5 כן (500 ביום)
-const SEARCH_MODELS = (process.env.GEMINI_SEARCH_MODELS || "gemini-2.5-flash-lite")
+// מודל לחיפוש בגוגל. gemini-2.5-flash-lite כבר לא זמין למשתמשים חדשים (404).
+// שימו לב: ייתכן שהחיפוש במודלים החדשים לא כלול בחבילה החינמית
+const SEARCH_MODELS = (process.env.GEMINI_SEARCH_MODELS || "gemini-3.5-flash-lite")
   .split(",").map((m) => m.trim()).filter(Boolean);
 // שגיאות שבהן כדאי לנסות מודל אחר: עומס, מגבלת שימוש, מודל לא קיים, תקלה בשרת
 const RETRY_STATUSES = new Set([404, 429, 500, 503]);
@@ -80,6 +80,7 @@ const GREETING_BACK = "שלום וברוכים השבים לקו הבינה, א�
 const NEXT_PROMPT = "שאלה נוספת, אחרי הצליל";
 const RETRY_PROMPT = "לא שמעתי טוב, נא לומר שוב את השאלה אחרי הצליל, ובסיום הקישו סולמית";
 const ERROR_TEXT = "סליחה, הייתה תקלה זמנית, נסו שוב אחרי הצליל";
+const ROUTE_FAILED_TEXT = "סליחה, לא הצלחתי למצוא כרגע מידע על המסלול, אפשר לברר בקו המידע של משרד התחבורה בכוכבית 8787";
 const BUSY_TEXT = "סליחה, הקו עמוס כרגע, נסו שוב בעוד כמה דקות";
 const MAX_ANSWER_CHARS = 1500; // הגבלת אורך התשובה המוקראת
 const MODEL_TIMEOUT_MS = 12000; // זמן מקסימלי לכל מודל
@@ -386,16 +387,18 @@ async function handle(params) {
     if (result.action === "bus_arrivals" && result.stop_code) {
       console.log(`[${callId}] זמני הגעה: תחנה ${result.stop_code}${result.line ? ` קו ${result.line}` : ""}`);
       answer = await busArrivals(result.stop_code, result.line);
-    } else if (result.action === "route_search" && result.search_query) {
-      console.log(`[${callId}] חיפוש מסלול: ${result.search_query}`);
+    } else if (result.action === "route_search") {
+      // לא מקריאים את result.answer: הוא נכתב לפני החיפוש ועלול להיות ניחוש
+      const query = result.search_query || result.question;
+      console.log(`[${callId}] חיפוש מסלול: ${query}`);
       const msLeft = REPLY_DEADLINE_MS - (Date.now() - started);
-      answer = (await searchRoute(result.search_query, msLeft)) || answer;
+      answer = (await searchRoute(query, msLeft)) || ROUTE_FAILED_TEXT;
     }
   } catch (err) {
     console.error(`[${callId}] שגיאה בתחבורה ציבורית:`, err.message);
     answer = result.action === "bus_arrivals"
       ? "סליחה, לא הצלחתי לקבל כרגע את זמני ההגעה, נסו שוב בעוד רגע"
-      : `${result.answer || "סליחה, לא הצלחתי לחפש כרגע את המסלול"}, כדאי לבדוק גם בכוכבית 8787`;
+      : ROUTE_FAILED_TEXT;
   }
   if (!answer) return askToRecord(call, callId, RETRY_PROMPT);
   console.log(`[${callId}] ענה: ${answer}`);
