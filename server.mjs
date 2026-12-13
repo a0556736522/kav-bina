@@ -233,15 +233,19 @@ function memoryText(turns) {
 
 // ---------- תאריך ושעה ----------
 
+// שעון ישראל: השעה, ו-noon(n) - התאריך בעוד n ימים (בשעה 12:00 UTC, כדי שהתאריך לא יזוז)
+function israelClock(now) {
+  const tz = "Asia/Jerusalem";
+  const [y, m, d] = now.toLocaleDateString("en-CA", { timeZone: tz }).split("-").map(Number);
+  const time = now.toLocaleTimeString("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit" });
+  return { time, hour: Number(time.slice(0, 2)), noon: (plusDays) => new Date(Date.UTC(y, m - 1, d + plusDays, 12)) };
+}
+
 // היום, השעה והתאריך (לועזי ועברי) לפי שעון ישראל. בלי זה המודל מנחש איזה יום היום.
 // התאריך העברי מתחלף בשקיעה, ואין לנו זמן שקיעה מדויק: בשעות שבהן השקיעה אפשרית
 // (16:00 עד 21:00, קיץ וחורף) מוסרים את שני התאריכים, והמודל מסביר זאת למתקשר.
 function timeText(now = new Date()) {
-  const tz = "Asia/Jerusalem";
-  const [y, m, d] = now.toLocaleDateString("en-CA", { timeZone: tz }).split("-").map(Number);
-  const time = now.toLocaleTimeString("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit" });
-  const hour = Number(time.slice(0, 2));
-  const noon = (plusDays) => new Date(Date.UTC(y, m - 1, d + plusDays, 12));
+  const { time, hour, noon } = israelClock(now);
   const civil = noon(0).toLocaleDateString("he-IL", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" });
   const hebrew = (plusDays) => noon(plusDays).toLocaleDateString("he-IL-u-ca-hebrew", { timeZone: "UTC", day: "numeric", month: "long", year: "numeric" });
 
@@ -252,6 +256,107 @@ function timeText(now = new Date()) {
 
   return `\n\nהזמן עכשיו בישראל: ${civil}, השעה ${time}. ${hebrewText}
 בכל שאלה על היום, התאריך או השעה הסתמך רק על הנתונים האלה, גם אם בשיחות קודמות נאמר אחרת.`;
+}
+
+// ---------- פרשת השבוע ----------
+
+const PARASHOT = ("בראשית,נח,לך לך,וירא,חיי שרה,תולדות,ויצא,וישלח,וישב,מקץ,ויגש,ויחי," +
+  "שמות,וארא,בא,בשלח,יתרו,משפטים,תרומה,תצוה,כי תשא,ויקהל,פקודי," +
+  "ויקרא,צו,שמיני,תזריע,מצורע,אחרי מות,קדושים,אמור,בהר,בחוקותי," +
+  "במדבר,נשא,בהעלותך,שלח,קרח,חקת,בלק,פנחס,מטות,מסעי," +
+  "דברים,ואתחנן,עקב,ראה,שופטים,כי תצא,כי תבוא,ניצבים,וילך,האזינו").split(",");
+
+// מתי פרשה מחוברת לזו שאחריה (מנהג ארץ ישראל), לפי התאריך העברי של השבת.
+// הכלל: צו לפני פסח בשנה פשוטה, במדבר לפני שבועות, דברים עד תשעה באב, ניצבים לפני ראש השנה.
+// בשנה מעוברת החודש נקרא Adar I או Adar II, ולכן ויקהל ופקודי לא מתחברות בה
+const COMBINED = {
+  "ויקהל": ({ month, day }) => month === "Adar" && day >= 23,
+  "תזריע": ({ month, day }) => month === "Iyar" || (month === "Nisan" && day > 21),
+  "אחרי מות": ({ month }) => month === "Iyar",
+  "בהר": ({ month, day }) => month === "Iyar" && day >= 21,
+  "מטות": ({ month, day }) => month === "Av" || (month === "Tamuz" && day >= 25),
+  "ניצבים": ({ day }) => day <= 25,
+};
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const hebrewFormat = new Intl.DateTimeFormat("en-u-ca-hebrew", { timeZone: "UTC", day: "numeric", month: "long" });
+
+function hebrewDay(date) {
+  const parts = Object.fromEntries(hebrewFormat.formatToParts(date).map((p) => [p.type, p.value]));
+  return { month: parts.month, day: Number(parts.day) };
+}
+
+// חג שבשבת שחלה בו לא קוראים פרשה מהסדר
+function holidayName({ month, day }) {
+  if (month === "Tishri") {
+    if (day <= 2) return "ראש השנה";
+    if (day === 10) return "יום כיפור";
+    if (day === 15) return "סוכות";
+    if (day > 15 && day < 22) return "חול המועד סוכות";
+    if (day === 22) return "שמחת תורה";
+  }
+  if (month === "Nisan") {
+    if (day === 15) return "פסח";
+    if (day > 15 && day < 21) return "חול המועד פסח";
+    if (day === 21) return "שביעי של פסח";
+  }
+  if (month === "Sivan" && day === 6) return "שבועות";
+  return "";
+}
+
+// מה קוראים בשבת מסוימת (12:00 UTC): { holiday } או { name }. אם החישוב לא הצליח - null.
+// הולכים אחורה עד שבת בראשית, ומשם סופרים את הפרשות קדימה
+function shabbatReading(shabbat) {
+  const target = shabbat.getTime();
+  const holiday = holidayName(hebrewDay(target));
+  if (holiday) return { holiday };
+  const isBereshit = ({ month, day }) => month === "Tishri" && day >= 23 && day <= 29;
+  let time = target;
+  for (let weeks = 0; !isBereshit(hebrewDay(time)); weeks++) {
+    if (weeks > 60) return null;
+    time -= WEEK_MS;
+  }
+  for (let i = 0; i < PARASHOT.length; time += WEEK_MS) {
+    const day = hebrewDay(time);
+    if (holidayName(day)) continue;
+    const combined = COMBINED[PARASHOT[i]]?.(day) === true;
+    if (time === target) return { name: combined ? `${PARASHOT[i]} ${PARASHOT[i + 1]}` : PARASHOT[i] };
+    i += combined ? 2 : 1;
+  }
+  return null;
+}
+
+// פרשת השבוע: של השבת הקרובה, ומשבת בשעה 17:00 של השבת הבאה. בשבת של חג - הפרשה הראשונה שאחריו.
+function weekParasha(now = new Date()) {
+  const { hour, noon } = israelClock(now);
+  const weekday = noon(0).getUTCDay();
+  const first = noon(weekday === 6 && hour >= 17 ? 7 : 6 - weekday);
+  const holiday = shabbatReading(first)?.holiday || "";
+  for (let week = 0; week < 4; week++) {
+    const shabbat = new Date(first.getTime() + week * WEEK_MS);
+    const name = shabbatReading(shabbat)?.name;
+    if (name) return { name, holiday, shabbat, after: shabbatReading(new Date(shabbat.getTime() + WEEK_MS)) };
+  }
+  return null;
+}
+
+function parashaText(now = new Date()) {
+  const week = weekParasha(now);
+  if (!week) return "";
+  const date = week.shabbat.toLocaleDateString("he-IL", { timeZone: "UTC", day: "numeric", month: "long" });
+  const after = week.after?.name ? ` בשבת שאחריה: ${week.after.name}.` : week.after?.holiday ? ` בשבת שאחריה חל ${week.after.holiday}.` : "";
+  const text = week.holiday
+    ? `בשבת הקרובה חל ${week.holiday}, ולכן לא קוראים בה פרשה מסדר הפרשות. הפרשה הבאה היא ${week.name}, בשבת ${date}.`
+    : `פרשת השבוע בארץ ישראל: ${week.name}, בשבת ${date}.`;
+  return `\n\n${text}${after}
+בכל שאלה על פרשת השבוע הסתמך רק על הנתונים האלה. בחיפוש על פרשת השבוע כתוב ב-search_query את שם הפרשה, למשל "שיעור פרשת ${week.name}".`;
+}
+
+// "שיעור על פרשת השבוע" -> "שיעור על פרשת ויגש". בלי זה יוטיוב מחזיר שיעורים על פרשות אחרות
+function namedParasha(query, now = new Date()) {
+  const name = weekParasha(now)?.name;
+  if (!name) return query;
+  return query.replace(/(?:ה?פרשה של השבוע|פרשת ה?שבוע)(?!\s+(?:הבא|שעבר|הקודם|שאחרי))/g, `פרשת ${name}`);
 }
 
 // ---------- Gemini ----------
@@ -300,7 +405,7 @@ function responseText(data) {
 
 async function askGemini(history, audio, memory) {
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + (YOUTUBE_API_KEY ? YOUTUBE_PROMPT : "") + memoryText(memory) + timeText() }] },
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT + (YOUTUBE_API_KEY ? YOUTUBE_PROMPT : "") + memoryText(memory) + timeText() + parashaText() }] },
     contents: [
       ...history,
       {
@@ -586,7 +691,7 @@ async function handle(params) {
     } else if (result.action.startsWith("youtube_") && !YOUTUBE_API_KEY) {
       answer = YOUTUBE_OFF_TEXT;
     } else if (result.action === "youtube_search") {
-      const query = result.search_query || result.question;
+      const query = namedParasha(result.search_query || result.question);
       console.log(`[${callId}] חיפוש ביוטיוב: ${query}`);
       const videos = await youtubeSearch(query);
       if (videos.length) {
@@ -682,6 +787,7 @@ const server = http.createServer(async (req, res) => {
 
 if (!GEMINI_API_KEY) console.warn("אזהרה: GEMINI_API_KEY לא מוגדר");
 if (!YEMOT_TOKEN) console.warn("אזהרה: YEMOT_TOKEN לא מוגדר");
+console.log(`פרשת השבוע: ${weekParasha()?.name || "החישוב לא הצליח"}`);
 console.log(YOUTUBE_API_KEY ? `יוטיוב: פעיל (${YOUTUBE_CHANNELS.length ? `${YOUTUBE_CHANNELS.length} ערוצים מאושרים` : "כל הערוצים"})` : "יוטיוב: כבוי (YOUTUBE_API_KEY לא מוגדר)");
 
 server.listen(PORT, () => {
