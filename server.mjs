@@ -129,7 +129,9 @@ const VIDEO_WAIT_TEXT = "הסיכום עדיין בהכנה, חכו כמה שנ�
 const NO_VIDEOS_TEXT = "קודם צריך לחפש סרטון, אמרו למשל, חפש ביוטיוב שיעור על פרשת השבוע";
 const WHICH_VIDEO_TEXT = "לא הבנתי איזה סרטון, אמרו את המספר שלו ברשימה";
 const CHOOSE_VIDEO_PROMPT = "אמרו את מספר הסרטון, אחרי הצליל";
-const CHOOSE_EPISODE_PROMPT = "אמרו את מספר הפרק, אחרי הצליל";
+const CHOOSE_EPISODE_PROMPT = "אמרו את מספר הפרק, או בקשה אחרת, אחרי הצליל";
+const NO_SUCH_EPISODE_TEXT = "אין ברשימה פרק במספר הזה";
+const NO_MORE_EPISODES_TEXT = "אין לי פרקים נוספים מהסוג הזה, אפשר לבקש נושא אחר";
 const NO_EPISODES_TEXT = "קודם צריך לבחור פרק, אמרו למשל, תשמיע ניגון, או תשמיע שיעור על פרשת השבוע";
 const WHICH_EPISODE_TEXT = "לא הבנתי איזה פרק, אמרו את המספר שלו ברשימה";
 const PODCASTS_OFF_TEXT = "אין לי כרגע פרקים להשמיע, אפשר לנסות שוב מאוחר יותר";
@@ -146,6 +148,8 @@ const REPLY_DEADLINE_MS = 32000; // זמן מקסימלי לתשובה כולה,
 const VIDEO_REPLY_MS = 25000; // כמה המתקשר מחכה לסיכום סרטון. אם לא הספיק, ההכנה ממשיכה ברקע
 const VIDEO_TIMEOUT_MS = 90000; // זמן מקסימלי להכנת סיכום ברקע
 const PLAY_WAIT_MS = 8000; // כמה שקט עד שאומרים למתקשר שהפרק בהכנה
+const CHOOSE_SECONDS = 5; // כמה לחכות להקשת מספר הפרק, לפני שעוברים להקלטה
+const MORE_KEY = "9"; // המקש לפרקים נוספים
 const MAX_PLAY_WAITS = 10; // אחרי כל כך הרבה הודעות המתנה מוותרים
 
 const calls = new Map(); // ApiCallId -> { history, turn, pendingPath, lastSeen, phone, memory, ... }
@@ -192,6 +196,19 @@ function askToRecord(call, callId, text) {
   const name = `${callId.replace(/[^A-Za-z0-9]/g, "")}_${call.turn}`;
   call.pendingPath = `${REC_FOLDER}/${name}.wav`;
   return `read=t-${toTts(text)}=rec,no,record,${REC_FOLDER},${name},no,no,no,1,${MAX_REC_SECONDS}`;
+}
+
+// מקריא או משמיע, ומחכה להקשה של ספרה אחת. אפשר להקיש גם באמצע ההשמעה.
+// שדות ההקשה: שם פרמטר, no = לשאול מחדש, מקסימום ומינימום ספרות, שניות המתנה, No = לא להקריא את ההקשה,
+// no,no = לא לחסום כוכבית ואפס, החלפת תווים, מקשים מותרים, פעם אחת, Ok = מותר לא להקיש, None, מקלדת, no = בלי אישור
+function askForKey(call, message, seconds) {
+  call.keyName = `key${Date.now()}`; // ימות המשיח צובר את כל הפרמטרים של השיחה, ולכן לכל הקשה צריך שם חדש
+  return `read=${message}=${call.keyName},no,1,1,${seconds},No,no,no,,,1,Ok,None,,no`;
+}
+
+// הספרה שהוקשה, או "" אם לא הוקש כלום או הוקשה סולמית
+function pressedKey(call, params) {
+  return (params[call.keyName] || "").replace(/\D/g, "");
 }
 
 // ---------- ימות המשיח: הקלטות וקבצי זיכרון ----------
@@ -748,7 +765,8 @@ function sameWord(asked, word) {
     (asked.length >= 5 && word.length >= 5 && almostEqual(asked, word));
 }
 
-// עד שלושה פרקים: קודם אלה שמתאימים ליותר מילים, ואחר כך החדשים. found = האם נמצאה התאמה למילים
+// עד שלושה פרקים: קודם אלה שמתאימים ליותר מילים, ואחר כך החדשים.
+// found = האם נמצאה התאמה למילים, more = האם נשארו עוד פרקים
 function findEpisodes(query, podcastNumber, offered) {
   const words = searchWords(query).filter((w) => !COMMON_WORDS.has(w));
   const all = podcasts.flatMap((p) => p.episodes);
@@ -765,7 +783,8 @@ function findEpisodes(query, podcastNumber, offered) {
   let matches = words.length ? search(chosen) : [];
   if (words.length && !matches.length && chosen !== all) matches = search(all);
   const list = matches.length ? matches : [...chosen].sort((a, b) => b.date - a.date);
-  return { found: !words.length || matches.length > 0, episodes: list.filter((e) => !offered.includes(e.url)).slice(0, 3) };
+  const fresh = list.filter((e) => !offered.includes(e.url));
+  return { found: !words.length || matches.length > 0, more: fresh.length > 3, episodes: fresh.slice(0, 3) };
 }
 
 function episodeListText(episodes, found) {
@@ -777,13 +796,40 @@ function episodeListText(episodes, found) {
 // חיפוש פרקים. אותה בקשה פעם נוספת ("יש עוד?") מחזירה את הפרקים הבאים
 function podcastSearch(call, query, podcastNumber) {
   const key = `${podcastNumber}|${searchWords(query).join(" ")}`;
-  if (call.episodeSearch !== key) call.offered = [];
-  call.episodeSearch = key;
-  const { found, episodes } = findEpisodes(query, podcastNumber, call.offered);
+  if (call.episodeSearch?.key !== key) call.offered = [];
+  call.episodeSearch = { key, query, podcastNumber };
+  const { found, more, episodes } = findEpisodes(query, podcastNumber, call.offered);
   if (!episodes.length) return "";
   call.episodes = episodes;
+  call.moreEpisodes = more;
   call.offered.push(...episodes.map((e) => e.url));
   return episodeListText(episodes, found);
+}
+
+// מקריא את הפרקים ומחכה להקשה של מספר הפרק. מי שלא מקיש עובר להקלטה, ויכול לבקש בדיבור
+function offerEpisodes(call, text) {
+  call.choosing = true;
+  const choose = call.episodes.length === 1 ? "להשמעה הקישו 1" : "לבחירה הקישו את מספר הפרק";
+  const more = call.moreEpisodes ? `, לפרקים נוספים הקישו ${MORE_KEY}` : "";
+  return askForKey(call, `t-${toTts(`${text}, ${choose}${more}, לבקשה אחרת הקישו סולמית`)}`, CHOOSE_SECONDS);
+}
+
+async function chooseEpisode(call, callId, params) {
+  call.choosing = false;
+  const key = pressedKey(call, params);
+  if (!key) return askToRecord(call, callId, CHOOSE_EPISODE_PROMPT);
+  console.log(`[${callId}] בחירת פרק בהקשה: ${key}`);
+  if (key === MORE_KEY && call.moreEpisodes) {
+    const text = podcastSearch(call, call.episodeSearch.query, call.episodeSearch.podcastNumber);
+    if (!text) return askToRecord(call, callId, `${NO_MORE_EPISODES_TEXT}, ${NEXT_PROMPT}`);
+    remember(call, "עוד פרקים", text);
+    return offerEpisodes(call, text);
+  }
+  const episode = call.episodes[Number(key) - 1];
+  if (!episode) return offerEpisodes(call, NO_SUCH_EPISODE_TEXT);
+  startPlay(call, episode);
+  remember(call, `פרק מספר ${key}`, `משמיע את ${episode.title}`);
+  return playNext(call, callId);
 }
 
 // קורא כותרת של מסגרת MP3: כמה בתים וכמה שניות יש בה. אם זו לא מסגרת - null
@@ -959,19 +1005,6 @@ async function waitForPart(play, ms) {
   }
 }
 
-// משמיע ומחכה שנייה למקש. כל מקש עוצר את ההשמעה, וכשלא הוקש כלום ימות המשיח שולח None.
-// שדות ההקשה: שם פרמטר, no = לשאול מחדש, מקסימום ומינימום ספרות, שניות המתנה, No = לא להקריא את ההקשה,
-// no,no = לא לחסום כוכבית ואפס, החלפת תווים, מקשים מותרים, פעם אחת, Ok = מותר לא להקיש, None, מקלדת, no = בלי אישור
-function playAndListen(play, message) {
-  play.sentAt = Date.now();
-  return `read=${message}=${playKey(play)},no,1,1,1,No,no,no,,,1,Ok,None,,no`;
-}
-
-// ימות המשיח צובר את כל הפרמטרים של השיחה, ולכן לכל הקשה צריך שם חדש
-function playKey(play) {
-  return `key${play.sentAt}`;
-}
-
 async function playNext(call, callId) {
   const { play } = call;
   await waitForPart(play, PLAY_WAIT_MS);
@@ -982,12 +1015,13 @@ async function playNext(call, callId) {
     play.introduced = true;
     play.current = part;
     play.waits = 0;
-    return playAndListen(play, `${intro}f-${part.path.replace(/\.wav$/, "")}`);
+    play.sentAt = Date.now();
+    return askForKey(call, `${intro}f-${part.path.replace(/\.wav$/, "")}`, 1);
   }
   if (!play.done && play.waits < MAX_PLAY_WAITS) {
     play.current = null;
     play.waits += 1;
-    return playAndListen(play, `t-${toTts(PLAY_WAIT_TEXT)}`);
+    return askForKey(call, `t-${toTts(PLAY_WAIT_TEXT)}`, 1);
   }
   console.log(`[${callId}] ההשמעה הסתיימה אחרי ${play.index} חלקים`);
   const text = play.done && !play.failed ? PLAY_END_TEXT : PLAY_FAILED_TEXT;
@@ -998,7 +1032,7 @@ async function playNext(call, callId) {
 // ימות המשיח חזר אחרי השמעה של חלק: או שהוא נגמר, או שהמתקשר הקיש
 async function continuePlay(call, callId, params) {
   const { play } = call;
-  const key = (params[playKey(play)] || "").replace(/\D/g, "");
+  const key = pressedKey(call, params);
   const heard = Math.round((Date.now() - play.sentAt) / 1000);
   const { current } = play;
   if (current && key === "6") {
@@ -1082,6 +1116,24 @@ async function busArrivals(stopCode, line) {
 
 // ---------- טיפול בשיחה ----------
 
+// שומר שאלה ותשובה להמשך השיחה, ולזיכרון בין שיחות
+function remember(call, question, answer, end = false) {
+  // ההיסטוריה נשמרת כטקסט (לא כהקלטות), כדי שהבקשות יישארו קטנות
+  call.history.push(
+    { role: "user", parts: [{ text: question }] },
+    { role: "model", parts: [{ text: JSON.stringify({ question, answer, end, action: "none" }) }] },
+  );
+  if (call.history.length > MAX_TURNS * 2) {
+    call.history.splice(0, call.history.length - MAX_TURNS * 2);
+  }
+  if (call.phone) {
+    const d = new Date().toLocaleDateString("he-IL", { timeZone: "Asia/Jerusalem" });
+    call.memory.push({ d, q: question, a: answer.slice(0, 400) });
+    call.memory = call.memory.slice(-MEMORY_TURNS);
+    saveMemory(call.phone, call.memory);
+  }
+}
+
 async function handle(params) {
   const callId = params.ApiCallId || "unknown";
 
@@ -1094,13 +1146,14 @@ async function handle(params) {
   let call = calls.get(callId);
   if (!call) {
     const phone = MEMORY_ENABLED ? cleanPhone(params.ApiPhone) : "";
-    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now(), phone, memory: [], videos: [], videoNumber: 0, summary: null, episodes: [], episodeSearch: "", offered: [], play: null };
+    call = { history: [], turn: 0, pendingPath: null, lastSeen: Date.now(), phone, memory: [], videos: [], videoNumber: 0, summary: null, episodes: [], episodeSearch: null, moreEpisodes: false, offered: [], choosing: false, keyName: "", play: null };
     calls.set(callId, call);
     if (phone) call.memory = await loadMemory(phone);
     return askToRecord(call, callId, call.memory.length ? GREETING_BACK : GREETING);
   }
   call.lastSeen = Date.now();
   if (call.play) return continuePlay(call, callId, params);
+  if (call.choosing) return chooseEpisode(call, callId, params);
 
   const path = call.pendingPath;
   if (!path) return askToRecord(call, callId, GREETING);
@@ -1124,6 +1177,7 @@ async function handle(params) {
   // תחבורה ציבורית, יוטיוב ופודקאסטים
   let answer = result.answer;
   let nextPrompt = NEXT_PROMPT;
+  let offering = false;
   try {
     if (result.action === "bus_arrivals" && result.stop_code) {
       console.log(`[${callId}] זמני הגעה: תחנה ${result.stop_code}${result.line ? ` קו ${result.line}` : ""}`);
@@ -1156,8 +1210,8 @@ async function handle(params) {
       const query = namedParasha(result.search_query);
       console.log(`[${callId}] חיפוש פרקים: ${query || "החדשים"} (פודקאסט ${result.podcast_number || "כלשהו"})`);
       answer = podcastSearch(call, query, result.podcast_number);
-      if (answer) nextPrompt = CHOOSE_EPISODE_PROMPT;
-      else answer = podcasts.length ? "אין לי פרקים נוספים מהסוג הזה, אפשר לבקש נושא אחר" : PODCASTS_OFF_TEXT;
+      offering = answer !== "";
+      if (!offering) answer = podcasts.length ? NO_MORE_EPISODES_TEXT : PODCASTS_OFF_TEXT;
     } else if (result.action === "podcast_play") {
       const episode = call.episodes[(result.episode_number || (call.episodes.length === 1 ? 1 : 0)) - 1];
       if (episode) {
@@ -1179,24 +1233,10 @@ async function handle(params) {
   if (!answer) return askToRecord(call, callId, RETRY_PROMPT);
   console.log(`[${callId}] ענה: ${answer}`);
 
-  // ההיסטוריה נשמרת כטקסט (לא כהקלטות), כדי שהבקשות יישארו קטנות
-  call.history.push(
-    { role: "user", parts: [{ text: result.question }] },
-    { role: "model", parts: [{ text: JSON.stringify({ question: result.question, answer, end: result.end, action: "none" }) }] },
-  );
-  if (call.history.length > MAX_TURNS * 2) {
-    call.history.splice(0, call.history.length - MAX_TURNS * 2);
-  }
-
-  // זיכרון בין שיחות
-  if (call.phone) {
-    const d = new Date().toLocaleDateString("he-IL", { timeZone: "Asia/Jerusalem" });
-    call.memory.push({ d, q: result.question, a: answer.slice(0, 400) });
-    call.memory = call.memory.slice(-MEMORY_TURNS);
-    saveMemory(call.phone, call.memory);
-  }
+  remember(call, result.question, answer, result.end);
 
   if (call.play) return playNext(call, callId);
+  if (offering) return offerEpisodes(call, answer);
 
   // המתקשר ביקש לסיים: מקריאים ברכת פרידה ומנתקים
   if (result.end) {
