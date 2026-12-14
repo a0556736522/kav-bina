@@ -19,8 +19,8 @@
 // - שיחה מוקלטת בין שני דוברים על כל נושא, שנכתבת ומוקלטת ב-Gemini.
 // - חיפוש באינטרנט (Tavily), מזג אוויר (Open-Meteo) וזמני היום (Hebcal).
 // - מייל ודרייב אחרי הקשת קוד: הקראה, מענה ושליחה של מיילים, והקראה, השמעה ושליחה של קבצים.
-//   פעיל רק אם מוגדרים GOOGLE_SCRIPT_URL, GOOGLE_SCRIPT_KEY ו-MAIL_PIN. ההתקנה מוסברת ב-google-script.gs.
-//   אפשר גם הקראת מיילים בלבד, בלי הסקריפט: MAIL_USER, MAIL_PASSWORD ו-MAIL_PIN.
+//   פעיל רק אם מוגדרים GOOGLE_KEY ו-MAIL_PIN. את GOOGLE_KEY יוצרים פעם אחת במחשב עם connect-google.ps1.
+//   אפשר גם הקראת מיילים בלבד, בלי החיבור הזה: MAIL_USER, MAIL_PASSWORD ו-MAIL_PIN.
 // - הודעה בתחילת השיחה כמה מיילים לא נקראו, רק לטלפונים שב-MAIL_PHONES.
 //
 // בלי ספריות חיצוניות: צריך רק Node.js בגרסה 18 ומעלה.
@@ -63,16 +63,15 @@ const TALK_MODELS = (process.env.GEMINI_TTS_MODELS || "gemini-3.8-flash-lite-tts
 const TALK_MAX_LINES = 16;
 const WEB_SEARCH = process.env.WEB_SEARCH !== "no"; // חיפוש באינטרנט. לביטול: WEB_SEARCH=no
 const TAVILY_API_KEY = process.env.TAVILY_API_KEY || ""; // לא חובה: עם מפתח יש יותר חיפושים
-const GOOGLE_SCRIPT_URL = (process.env.GOOGLE_SCRIPT_URL || "").trim();
-const GOOGLE_SCRIPT_KEY = (process.env.GOOGLE_SCRIPT_KEY || "").trim();
-const GOOGLE_URL_OK = /^https:\/\/script\.google\.com\/[\w.\/-]+\/exec$/.test(GOOGLE_SCRIPT_URL);
+const GOOGLE_KEY = (process.env.GOOGLE_KEY || "").trim(); // מזהה, סוד והרשאה, מופרדים בקו. נותן גישה למייל ולדרייב, לא מראים לאף אחד
+const GOOGLE_KEY_OK = /^[\w.-]+\.apps\.googleusercontent\.com\|[\w-]+\|[\w\/.-]+$/.test(GOOGLE_KEY);
 const MAIL_HOST = process.env.MAIL_HOST || "imap.gmail.com";
 const MAIL_USER = (process.env.MAIL_USER || "").trim();
 const MAIL_PASSWORD = (process.env.MAIL_PASSWORD || "").replace(/\s/g, ""); // סיסמת אפליקציה של גוגל, לא הסיסמה הרגילה
 const MAIL_PIN = (process.env.MAIL_PIN || "").trim(); // הקוד שמקישים בטלפון, 6 עד 10 ספרות
 const MAIL_PHONES = (process.env.MAIL_PHONES || "").split(",").map((p) => p.replace(/\D/g, "")).filter(Boolean); // הטלפונים של בעל הקו: רק מהם אפשר להיכנס, ורק להם נאמר כמה מיילים חדשים יש
 const PIN_OK = /^\d{6,10}$/.test(MAIL_PIN);
-const GOOGLE_ON = Boolean(PIN_OK && GOOGLE_URL_OK && GOOGLE_SCRIPT_KEY); // מייל, שליחה ודרייב
+const GOOGLE_ON = Boolean(PIN_OK && GOOGLE_KEY_OK); // מייל, שליחה ודרייב
 const MAIL_ON = GOOGLE_ON || Boolean(PIN_OK && MAIL_USER && MAIL_PASSWORD);
 const MAIL_LIST = 15; // כמה מיילים אחרונים להציע
 const MAIL_MAX_BYTES = 300000; // כמה להוריד מכל מייל. הטקסט נמצא בהתחלה, לפני הקבצים המצורפים
@@ -84,7 +83,8 @@ const MAIL_CONFIRM_CHARS = 900; // כמה מתוכן המייל להקריא ל�
 const MAIL_MAX_QUESTIONS = 5;
 const MAIL_DAILY_SENDS = 20; // הגנה, אם הקוד יגיע לידיים זרות
 const GOOGLE_TIMEOUT_MS = 20000;
-const GOOGLE_SLOW_MS = 28000; // לפעולות איטיות בסקריפט, עדיין לפני שימות המשיח מוותר
+const GOOGLE_SLOW_MS = 28000; // לפעולות איטיות, עדיין לפני שימות המשיח מוותר
+const DRIVE_MAX_BYTES = 20 * 1024 * 1024; // קובץ להשמעה, להקראה או לצירוף למייל
 const CONTACTS_TTL_MS = 60 * 60 * 1000;
 const MAIL_MAX_FAILURES = 5; // אחרי כל כך הרבה קודים שגויים המייל ננעל
 const MAIL_LOCK_MS = 60 * 60 * 1000;
@@ -104,6 +104,9 @@ const SEARCH_API = process.env.SEARCH_API_URL || "https://api.tavily.com/search"
 const WEATHER_API = process.env.WEATHER_API_URL || "https://api.open-meteo.com/v1/forecast";
 const GEOCODING_API = process.env.GEOCODING_API_URL || "https://geocoding-api.open-meteo.com/v1/search";
 const ZMANIM_API = process.env.ZMANIM_API_URL || "https://www.hebcal.com/zmanim";
+const GOOGLE_TOKEN_API = process.env.GOOGLE_TOKEN_API_URL || "https://oauth2.googleapis.com/token";
+const GMAIL_API = process.env.GMAIL_API_URL || "https://gmail.googleapis.com/";
+const DRIVE_API = process.env.DRIVE_API_URL || "https://www.googleapis.com/";
 
 // ההנחיות לבינה המלאכותית - אפשר לשנות לפי הצורך
 const SYSTEM_PROMPT = `אתה עוזר קולי בשם "קו הבינה", שעונה בטלפון למתקשרים מטלפון כשר.
@@ -259,7 +262,7 @@ const WEB_QUOTA_TEXT = "סליחה, החיפושים באינטרנט להיום
 const PLACE_NOT_FOUND_TEXT = "לא מצאתי את היישוב הזה, אפשר לומר שם של עיר קרובה";
 const MAIL_PIN_PROMPT = "הקישו את הקוד הסודי שלכם, ובסיום סולמית";
 const MAIL_LOCKED_TEXT = "הוקשו יותר מדי קודים שגויים, המיילים והקבצים נעולים לשעה";
-const GOOGLE_LOGIN_TEXT = "לא הצלחתי להתחבר לחשבון הגוגל, צריך לבדוק ברנדר את הכתובת ואת המפתח של הסקריפט";
+const GOOGLE_LOGIN_TEXT = "לא הצלחתי להתחבר לחשבון הגוגל, צריך לחבר אותו מחדש במחשב";
 const MAIL_NOT_SENT_TEXT = "המייל לא נשלח";
 const MAIL_MAYBE_SENT_TEXT = "לא קיבלתי אישור שהמייל נשלח, כדאי לבדוק לפני ששולחים שוב";
 const MAIL_TO_PROMPT = "אמרו למי לשלוח, שם או כתובת מייל, אחרי הצליל, ובסיום הקישו סולמית";
@@ -1629,11 +1632,7 @@ async function countUnseen(command) {
 
 // המיילים האחרונים, מהחדש לישן, ומספר המיילים שלא נקראו בתיבה
 async function loadMailList() {
-  if (GOOGLE_ON) {
-    const { unread, list } = await google("list");
-    const address = (from) => (/<([^<>]+)>/.exec(from)?.[1] || from).trim();
-    return { unread, list: list.map((m) => ({ ...m, uid: m.id, from: senderName(m.from), replyTo: address(m.replyTo), date: new Date(m.date) })) };
-  }
+  if (GOOGLE_ON) return gmailList(AbortSignal.timeout(GOOGLE_TIMEOUT_MS));
   return withMailbox(async (command, inbox) => {
     const total = Number(inbox.map((l) => /^\* (\d+) EXISTS/i.exec(l.text)?.[1]).find(Boolean) || 0);
     if (!total) return { unread: 0, list: [] };
@@ -1652,7 +1651,7 @@ async function loadMailList() {
 
 async function loadMailText(uid) {
   if (GOOGLE_ON) {
-    const { parts } = await google("read", { id: uid }); // מסמן את המייל כנקרא
+    const parts = await gmailRead(uid, AbortSignal.timeout(GOOGLE_TIMEOUT_MS)); // מסמן את המייל כנקרא
     if (parts.length === 1) return cleanMailText(parts[0].text);
     return parts.map((p, i) => `הודעה ${i + 1} מאת ${senderName(p.from)}:\n${cleanMailText(p.text)}`).join("\n");
   }
@@ -1780,38 +1779,300 @@ function mailDay(date) {
 }
 
 // ---------- החיבור לחשבון הגוגל ----------
-// הסקריפט google-script.gs רץ בחשבון הגוגל של בעל הקו, ודרכו הקו מגיע למייל ולדרייב.
+// השרת פונה ישירות ל-Gmail ולדרייב של בעל הקו, בהרשאה שהוא נתן פעם אחת במחשב שלו (connect-google.ps1).
 // החיבור הוא ב-HTTPS רגיל, ולכן הוא עובד גם בחבילה החינמית של Render, שחוסמת שליחת מיילים ב-SMTP.
 
-async function google(action, data = {}, ms = GOOGLE_TIMEOUT_MS) {
-  const res = await fetch(GOOGLE_SCRIPT_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...data, key: GOOGLE_SCRIPT_KEY, action }),
-    signal: AbortSignal.timeout(ms),
+let googleAccess = { until: 0 }; // אישור זמני לשעה, מתחדש לבד. פניות שיוצאות יחד מחכות לאותו אישור
+
+function googleToken() {
+  if (Date.now() < googleAccess.until) return googleAccess.waiting;
+  const access = { until: Infinity };
+  access.waiting = renewGoogleToken().then(({ access_token, expires_in }) => {
+    access.token = access_token;
+    access.until = Date.now() + (expires_in - 120) * 1000;
+    return access_token;
+  }, (err) => {
+    access.until = 0;
+    throw err;
   });
-  const text = await res.text();
-  let reply = null;
-  try {
-    reply = JSON.parse(text);
-  } catch {
-    // דף של גוגל במקום תשובה: הכתובת לא נכונה, או שהגישה לסקריפט לא פתוחה
-  }
-  if (reply && !reply.error) return reply;
-  const err = new Error(!reply ? `הסקריפט של גוגל לא החזיר תשובה תקינה (${res.status})`
-    : reply.error === "key" ? "GOOGLE_SCRIPT_KEY לא תואם למפתח שבסקריפט"
-      : `הפעולה ${action} בסקריפט של גוגל נכשלה (${reply.error}), הפרטים בסקריפט תחת "ביצועים"`);
-  err.login = reply ? reply.error === "key" : res.status < 500;
-  err.refused = err.login || Boolean(reply); // הסקריפט ענה שהפעולה לא בוצעה
-  err.size = reply?.error === "size";
+  googleAccess = access;
+  return access.waiting;
+}
+
+async function renewGoogleToken() {
+  const [client_id, client_secret, refresh_token] = GOOGLE_KEY.split("|");
+  const res = await fetch(GOOGLE_TOKEN_API, {
+    method: "POST",
+    body: new URLSearchParams({ client_id, client_secret, refresh_token, grant_type: "refresh_token" }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const reply = await res.json().catch(() => ({}));
+  if (res.ok && reply.access_token) return reply;
+  const err = new Error(`גוגל לא אישר את החיבור (${res.status} ${reply.error || ""}), צריך לחבר מחדש עם connect-google.ps1`);
+  err.login = res.status < 500 && res.status !== 429;
   throw err;
 }
 
-// האנשים שבעל הקו התכתב איתם. נשמרים רק בזיכרון השרת, כי לגוגל לוקח זמן לאסוף אותם
+// פנייה אחת לגוגל. שאילתה שנכשלה בגלל עומס מנסים שוב, אבל לא שליחה
+async function google(address, { params = {}, signal, headers, ...options } = {}) {
+  const url = new URL(address);
+  for (const [name, value] of Object.entries(params)) for (const one of [value].flat()) url.searchParams.append(name, one);
+  for (let attempt = 1; ; attempt++) {
+    const token = await googleToken();
+    const res = await fetch(url, { ...options, headers: { ...headers, Authorization: `Bearer ${token}` }, signal });
+    if (res.ok) return res;
+    const detail = await res.text().catch(() => "");
+    if (res.status === 401 && attempt === 1) {
+      if (googleAccess.token === token) googleAccess.until = 0;
+      continue;
+    }
+    if (!options.method && attempt < 3 && (res.status === 429 || res.status >= 500 || /rateLimitExceeded/i.test(detail))) {
+      await new Promise((resolve) => setTimeout(resolve, attempt * 700));
+      continue;
+    }
+    const reason = /"message":\s*"([^"]*)"/.exec(detail)?.[1] || "";
+    const err = new Error(`גוגל החזיר ${res.status} מ-${url.pathname.split("/").slice(1, 3).join("/")}: ${reason.slice(0, 200)}`);
+    err.status = res.status;
+    // ההרשאה בוטלה, חסרה, או שהשירות לא הופעל במסוף של גוגל
+    err.login = res.status === 401 || /accessNotConfigured|SERVICE_DISABLED|insufficientPermissions|SCOPE_INSUFFICIENT/.test(detail);
+    throw err;
+  }
+}
+
+async function gmail(path, options) {
+  return (await google(`${GMAIL_API}gmail/v1/users/me/${path}`, options)).json();
+}
+
+function drive(path, options) {
+  return google(`${DRIVE_API}drive/v3/files${path}`, options);
+}
+
+// מידע וקובץ בבקשה אחת, כמו שגוגל מבקש בהעלאה
+function googleUpload(info, type, data) {
+  const mark = `kav${Date.now()}`;
+  const head = `--${mark}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(info)}\r\n--${mark}\r\nContent-Type: ${type}\r\n\r\n`;
+  return {
+    method: "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${mark}` },
+    body: new Blob([head, data, `\r\n--${mark}--`]),
+  };
+}
+
+// כמה פניות יחד, כי גוגל חוסם הרבה פניות בבת אחת
+async function inTurns(list, run, together = 8) {
+  const results = [];
+  for (let i = 0; i < list.length; i += together) results.push(...await Promise.all(list.slice(i, i + together).map(run)));
+  return results;
+}
+
+function gmailHeader({ payload }, name) {
+  const value = (payload?.headers || []).find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || "";
+  return value.includes("=?") ? decodeHeader(value) : value;
+}
+
+function mailAddress(value) {
+  return (/<([^<>]+)>/.exec(value)?.[1] || value).trim();
+}
+
+async function checkGoogle(signal) {
+  await Promise.all([gmail("labels/INBOX", { signal }), drive("", { params: { pageSize: 1, fields: "files(id)" }, signal })]);
+}
+
+async function gmailCount(signal) {
+  const [inbox, recent] = await Promise.all([
+    gmail("labels/INBOX", { signal }),
+    gmail("threads", { params: { q: "in:inbox is:unread newer_than:1d", maxResults: 50 }, signal }),
+  ]);
+  return { unread: inbox.threadsUnread || 0, recent: (recent.threads || []).length };
+}
+
+// מכל התכתבות: ההודעה האחרונה שקיבלת
+async function gmailList(signal) {
+  const [inbox, found] = await Promise.all([
+    gmail("labels/INBOX", { signal }),
+    gmail("threads", { params: { labelIds: "INBOX", maxResults: MAIL_LIST }, signal }),
+  ]);
+  const threads = await inTurns(found.threads || [], ({ id }) =>
+    gmail(`threads/${id}`, { params: { format: "metadata", metadataHeaders: ["From", "Reply-To", "Subject"] }, signal }));
+  const list = threads.map(({ messages = [] }) => {
+    const real = messages.filter((m) => !m.labelIds?.includes("DRAFT"));
+    const m = real.filter((x) => !x.labelIds?.includes("SENT")).pop() || real.pop();
+    return m && {
+      uid: m.id,
+      seen: !messages.some((x) => x.labelIds?.includes("UNREAD")),
+      from: senderName(gmailHeader(m, "From")),
+      replyTo: mailAddress(gmailHeader(m, "Reply-To") || gmailHeader(m, "From")),
+      subject: gmailHeader(m, "Subject"),
+      date: new Date(Number(m.internalDate)),
+    };
+  });
+  return { unread: inbox.threadsUnread || 0, list: list.filter(Boolean) };
+}
+
+// טקסט בעברית: בדרך כלל UTF-8, ובקבצים ובמיילים ישנים windows-1255
+function decodeText(bytes, charset = "windows-1255") {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return decodeBytes(bytes.toString("latin1"), charset);
+  }
+}
+
+// כמו mailParts, למייל שגוגל כבר פירק לחלקים
+function gmailParts({ mimeType = "", filename, headers = [], body = {}, parts = [] }) {
+  if (filename) return [];
+  if (parts.length) return parts.flatMap(gmailParts);
+  if (!body.data || !/^text\/(plain|html)$/i.test(mimeType)) return [];
+  const type = headers.find((h) => /^content-type$/i.test(h.name))?.value || "";
+  const text = decodeText(Buffer.from(body.data, "base64url"), /charset="?([^";\s]+)/i.exec(type)?.[1]);
+  const html = /html$/i.test(mimeType);
+  return [{ html, text: html ? htmlText(text) : text }];
+}
+
+// כל ההודעות שלא נקראו בהתכתבות, או ההודעה עצמה. ההתכתבות מסומנת כנקראה
+async function gmailRead(id, signal) {
+  const { threadId } = await gmail(`messages/${id}`, { params: { format: "minimal" }, signal });
+  const { messages } = await gmail(`threads/${threadId}`, { params: { format: "full" }, signal });
+  const unread = messages.filter((m) => m.labelIds?.includes("UNREAD") && !m.labelIds.includes("DRAFT"));
+  await gmail(`threads/${threadId}/modify`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ removeLabelIds: ["UNREAD"] }), signal,
+  });
+  return (unread.length ? unread : messages.filter((m) => m.id === id)).map((m) => {
+    const parts = gmailParts(m.payload).filter((p) => p.text.trim());
+    return { from: gmailHeader(m, "From"), text: (parts.find((p) => !p.html) || parts[0] || { text: "" }).text };
+  });
+}
+
+// האנשים שבעל הקו התכתב איתם לאחרונה, מהנפוץ לנדיר
+async function gmailContacts(signal) {
+  const me = (await gmail("profile", { signal })).emailAddress.toLowerCase();
+  const found = new Map();
+  const add = (value, weight) => {
+    for (const part of value.match(/(?:"[^"]*"|[^,"])+/g) || []) {
+      const address = (/<([^<>\s]+@[^<>\s]+)>/.exec(part) || /^\s*([^\s<>"]+@[^\s<>"]+)\s*$/.exec(part) || [])[1];
+      if (!address || address.toLowerCase() === me || /no-?_?reply|do-?not|notification|mailer-daemon|newsletter/i.test(address)) continue;
+      const entry = found.get(address.toLowerCase()) || { name: "", address, weight: 0 };
+      entry.weight += weight;
+      entry.name = entry.name || (part.includes("<") ? part.replace(/<.*/, "").replace(/["']/g, "").trim() : "");
+      found.set(address.toLowerCase(), entry);
+    }
+  };
+  for (const [q, header, weight] of [["in:sent", "To", 3], ["in:inbox", "From", 1]]) {
+    const { messages = [] } = await gmail("messages", { params: { q, maxResults: 60 }, signal });
+    const full = await inTurns(messages, ({ id }) => gmail(`messages/${id}`, { params: { format: "metadata", metadataHeaders: header }, signal }));
+    for (const m of full) add(gmailHeader(m, header), weight);
+  }
+  return [...found.values()].sort((a, b) => b.weight - a.weight).slice(0, 300).map(({ name, address }) => ({ name, address }));
+}
+
+// עברית בכותרת של מייל, בקטעים קצרים כמו שהתקן דורש
+function mimeWords(text) {
+  const words = [""];
+  for (const char of text.replace(/\s+/g, " ")) {
+    if (Buffer.from(words[words.length - 1] + char).length > 45) words.push("");
+    words[words.length - 1] += char;
+  }
+  return words.map((w) => `=?UTF-8?B?${Buffer.from(w).toString("base64")}?=`).join("\r\n ");
+}
+
+function mimeBody(type, bytes, extra = "") {
+  return `Content-Type: ${type}\r\nContent-Transfer-Encoding: base64\r\n${extra}\r\n${bytes.toString("base64").replace(/.{76}/g, "$&\r\n")}\r\n`;
+}
+
+// שולח לנמען אחד בלבד, או עונה להודעה. מגיעים לכאן רק אחרי שהמתקשר שמע הכול והקיש 1
+async function gmailSend({ to, subject, body, replyId, file }, signal) {
+  const headers = ["MIME-Version: 1.0"];
+  const info = {};
+  let title = subject;
+  if (to === "me") to = (await gmail("profile", { signal })).emailAddress;
+  if (!/^[^\s,;<>"]+@[^\s,;<>"]+\.[^\s,;<>"]+$/.test(to)) throw new Error("כתובת הנמען לא תקינה");
+  if (replyId) {
+    const m = await gmail(`messages/${replyId}`, { params: { format: "metadata", metadataHeaders: ["Message-ID", "References", "Subject"] }, signal });
+    const id = gmailHeader(m, "Message-ID");
+    title = gmailHeader(m, "Subject");
+    if (!/^re:/i.test(title)) title = `Re: ${title}`;
+    info.threadId = m.threadId;
+    if (id) headers.push(`In-Reply-To: ${id}`, `References: ${`${gmailHeader(m, "References")} ${id}`.trim().replace(/\s+/g, "\r\n ")}`);
+  }
+  headers.push(`To: ${to}`, `Subject: ${mimeWords(title)}`);
+  let content = mimeBody("text/plain; charset=UTF-8", Buffer.from(body));
+  if (file) {
+    const { name, type, bytes } = await driveAttachment(file, signal);
+    const fileName = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
+    const mark = `mail${Date.now()}`;
+    headers.push(`Content-Type: multipart/mixed; boundary=${mark}`);
+    content = `\r\n--${mark}\r\n${content}--${mark}\r\n${mimeBody(type, bytes, `Content-Disposition: attachment; filename*=UTF-8''${fileName}\r\n`)}--${mark}--`;
+  }
+  const upload = googleUpload(info, "message/rfc822", `${headers.join("\r\n")}\r\n${content}`);
+  try {
+    await google(`${GMAIL_API}upload/gmail/v1/users/me/messages/send`, { ...upload, params: { uploadType: "multipart" }, signal });
+  } catch (err) {
+    err.maybeSent = !err.login && !(err.status < 500); // אין תשובה ברורה מגוגל, אולי המייל כן נשלח
+    throw err;
+  }
+}
+
+// עד חמישה קבצים, מהחדש לישן: לפי השם, ואם אין, לפי התוכן. בלי מילים: הקבצים מהחודש האחרון
+async function driveFind(query, signal) {
+  const words = query.split(/\s+/).filter(Boolean).slice(0, 6).map((w) => w.replace(/[\\']/g, "\\$&"));
+  const all = (field) => words.map((w) => `${field} contains '${w}'`).join(" and ");
+  const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19);
+  const searches = words.length
+    ? [all("name"), all("fullText"), words.length > 1 && `(${words.map((w) => `name contains '${w}'`).join(" or ")})`].filter(Boolean)
+    : [`modifiedTime > '${monthAgo}'`];
+  for (const search of searches) {
+    const q = `${search} and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+    const { files = [] } = await (await drive("", { params: { q, pageSize: 100, fields: "files(id,name,mimeType,modifiedTime,size)" }, signal })).json();
+    if (files.length) {
+      return files.map((f) => ({ id: f.id, name: f.name, type: f.mimeType, date: f.modifiedTime, size: Number(f.size || 0) }))
+        .sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 5);
+    }
+  }
+  return [];
+}
+
+async function driveDownload({ id, size }, signal) {
+  if (size > DRIVE_MAX_BYTES) {
+    const err = new Error("הקובץ גדול מדי");
+    err.size = true;
+    throw err;
+  }
+  return drive(`/${id}`, { params: { alt: "media" }, signal });
+}
+
+// מסמך של גוגל נשלח כ-PDF, וכל קובץ אחר כמו שהוא
+async function driveAttachment(file, signal) {
+  const pdf = "application/pdf";
+  const ofGoogle = /^application\/vnd\.google-apps\./.test(file.type);
+  const res = ofGoogle ? await drive(`/${file.id}/export`, { params: { mimeType: pdf }, signal }) : await driveDownload(file, signal);
+  return { name: ofGoogle ? `${file.name}.pdf` : file.name, type: ofGoogle ? pdf : file.type, bytes: Buffer.from(await res.arrayBuffer()) };
+}
+
+const GOOGLE_DOC = "application/vnd.google-apps.document";
+
+async function driveText(file, signal) {
+  const read = async (id, mimeType) => (await drive(`/${id}/export`, { params: { mimeType }, signal })).text();
+  if (file.type === GOOGLE_DOC) return read(file.id, "text/plain");
+  if (/google-apps\.spreadsheet$/.test(file.type)) { // גוגל מחזיר כאן רק את הגיליון הראשון
+    return (await read(file.id, "text/tab-separated-values")).split("\n").map((row) => row.trim().split(/\s*\t\s*/).filter(Boolean).join(", ")).join("\n");
+  }
+  const bytes = Buffer.from(await (await driveDownload(file, signal)).arrayBuffer());
+  if (/^text\//.test(file.type)) return decodeText(bytes);
+  // PDF ו-Word: גוגל ממיר אותם למסמך זמני, קוראים אותו ומוחקים אותו מיד. הקובץ המקורי לא משתנה
+  const upload = googleUpload({ name: "זמני של קו הבינה", mimeType: GOOGLE_DOC }, file.type, bytes);
+  const copy = await (await google(`${DRIVE_API}upload/drive/v3/files`, { ...upload, params: { uploadType: "multipart", ocrLanguage: "he", fields: "id" }, signal })).json();
+  try {
+    return await read(copy.id, "text/plain");
+  } finally {
+    drive(`/${copy.id}`, { method: "DELETE", signal: AbortSignal.timeout(GOOGLE_TIMEOUT_MS) }).catch((err) => console.warn(`המסמך הזמני לא נמחק: ${err.message}`));
+  }
+}
+
+// האנשים שבעל הקו התכתב איתם. נשמרים רק בזיכרון השרת, כי לוקח זמן לאסוף אותם
 let contacts = { at: 0, list: [] };
 
 async function loadContacts() {
-  contacts = { list: (await google("contacts", {}, 90000)).contacts, at: Date.now() };
+  contacts = { list: await gmailContacts(AbortSignal.timeout(90000)), at: Date.now() };
   return contacts.list;
 }
 
@@ -1832,7 +2093,7 @@ async function loadMailNews(call, callId, phone) {
   if (!MAIL_ON || !phone || !MAIL_PHONES.includes(phone)) return;
   refreshContacts();
   try {
-    const text = mailNewsText(GOOGLE_ON ? await google("count", {}, MAIL_TIMEOUT_MS) : { unread: await withMailbox(countUnseen) });
+    const text = mailNewsText(GOOGLE_ON ? await gmailCount(AbortSignal.timeout(MAIL_TIMEOUT_MS)) : { unread: await withMailbox(countUnseen) });
     if (!call.mailOpen) call.news = text;
   } catch (err) {
     console.error(`[${callId}] ספירת המיילים נכשלה:`, err.message);
@@ -2041,7 +2302,7 @@ function offerPeople(call, intro = "") {
 function continueDraft(call, callId, intro = "") {
   const { mail } = call;
   const { draft } = mail;
-  const about = !draft.to ? "to" : !draft.body && !draft.fileId ? "body" : "";
+  const about = !draft.to ? "to" : !draft.body && !draft.file ? "body" : "";
   if (!about) return confirmDraft(call);
   draft.questions = (draft.questions || 0) + 1;
   if (draft.questions > MAIL_MAX_QUESTIONS) return endDraft(call, callId, `לא הצלחתי להבין, ${MAIL_NOT_SENT_TEXT}`);
@@ -2065,7 +2326,7 @@ async function takeDictation(call, callId) {
 }
 
 function draftSubject(draft) {
-  return draft.subject || draft.fileName || "הודעה מהטלפון";
+  return draft.subject || (draft.file && fileTitle(draft.file)) || "הודעה מהטלפון";
 }
 
 function confirmDraft(call) {
@@ -2075,7 +2336,7 @@ function confirmDraft(call) {
   const body = draft.body.length > MAIL_CONFIRM_CHARS ? `${draft.body.slice(0, MAIL_CONFIRM_CHARS)}, והמשך הטקסט` : draft.body;
   return askMail(call, [
     `${draft.replyId ? "תשובה" : "מייל"} אל ${personText(draft.to)}`, draft.replyId ? "" : `בנושא ${draftSubject(draft)}`,
-    draft.fileId ? `עם הקובץ ${draft.fileName}` : "", body ? `התוכן, ${body}` : "בלי טקסט",
+    draft.file ? `עם הקובץ ${fileTitle(draft.file)}` : "", body ? `התוכן, ${body}` : "בלי טקסט",
     "לשליחה הקישו 1", "להקלטת התוכן מחדש 2", draft.replyId ? "" : "לשינוי הנמען 3", "לביטול סולמית",
   ].filter(Boolean).join(", "), 10);
 }
@@ -2094,11 +2355,11 @@ async function sendDraft(call, callId) {
   sentMails.push(Date.now());
   call.mail.step = "sending"; // פנייה נוספת באמצע לא תשלח פעמיים
   try {
-    await google("send", { to: draft.to.address, replyId: draft.replyId, subject: draftSubject(draft), body: draft.body, fileId: draft.fileId }, GOOGLE_SLOW_MS);
+    await gmailSend({ to: draft.to.address, replyId: draft.replyId, subject: draftSubject(draft), body: draft.body, file: draft.file }, AbortSignal.timeout(GOOGLE_SLOW_MS));
   } catch (err) {
     console.error(`[${callId}] שליחת מייל:`, err.message);
     if (err.login) throw err;
-    return endDraft(call, callId, err.size ? `הקובץ גדול מדי לשליחה, ${MAIL_NOT_SENT_TEXT}` : err.refused ? `סליחה, הייתה תקלה, ${MAIL_NOT_SENT_TEXT}` : MAIL_MAYBE_SENT_TEXT);
+    return endDraft(call, callId, err.size ? `הקובץ גדול מדי לשליחה, ${MAIL_NOT_SENT_TEXT}` : err.maybeSent ? MAIL_MAYBE_SENT_TEXT : `סליחה, הייתה תקלה, ${MAIL_NOT_SENT_TEXT}`);
   }
   console.log(`[${callId}] מייל נשלח`);
   return endDraft(call, callId, draft.replyId ? "התשובה נשלחה" : "המייל נשלח");
@@ -2144,7 +2405,7 @@ function fileTitle({ name }) {
 }
 
 async function showFiles(call, callId, query) {
-  const { files } = await google("files", { query }, GOOGLE_SLOW_MS);
+  const files = await driveFind(query || "", AbortSignal.timeout(GOOGLE_SLOW_MS));
   if (!files.length) return closeMail(call, callId, query ? "לא מצאתי בדרייב קובץ כזה, אפשר לנסות במילים אחרות" : "לא מצאתי בדרייב קבצים מהחודש האחרון");
   call.mail = { step: "files", files, file: files[0], chunks: null, chunk: 0 };
   return files.length === 1 ? offerFile(call, "מצאתי קובץ אחד") : offerFiles(call);
@@ -2172,7 +2433,7 @@ function offerFile(call, intro = "") {
 
 async function readFile(call) {
   const { mail } = call;
-  const load = async () => cleanMailText((await google("text", { id: mail.file.id }, GOOGLE_SLOW_MS)).text);
+  const load = async () => cleanMailText(await driveText(mail.file, AbortSignal.timeout(GOOGLE_SLOW_MS)));
   const { text, more } = await readChunk(mail, load, "לא מצאתי בקובץ הזה טקסט להקראה");
   return askMail(call, [text, more ? "להמשך הקישו 1" : "סוף הקובץ, לשמיעה חוזרת הקישו 1", ...fileKeys(mail)].filter(Boolean).join(", "));
 }
@@ -2186,8 +2447,8 @@ function playFile(call, callId) {
     ending: "הקובץ הסתיים",
     make: async function* () {
       try {
-        const { data } = await google("audio", { id: file.id }, 90000);
-        yield* audioParts((async function* () { yield Buffer.from(data, "base64"); })(), { seconds: 0 });
+        const res = await driveDownload(file, AbortSignal.timeout(90000));
+        yield* audioParts(res.body, { seconds: 0 });
       } catch (err) {
         err.callerText = err.size ? "הקובץ הזה גדול מדי להשמעה" : "סליחה, לא הצלחתי להשמיע את הקובץ";
         throw err;
@@ -2210,7 +2471,7 @@ function fileKey(call, callId, key) {
   const kind = fileKind(mail.file);
   if (key === "1" && kind) return kind === "audio" ? playFile(call, callId) : readFile(call);
   if (key === "2") {
-    call.mail = { step: "dictate", draft: { fileId: mail.file.id, fileName: fileTitle(mail.file), body: "" } };
+    call.mail = { step: "dictate", draft: { file: mail.file, body: "" } };
     return continueDraft(call, callId);
   }
   if (key === "3" && mail.files.length > 1) return offerFiles(call);
@@ -2478,13 +2739,12 @@ console.log(`פרשת השבוע: ${weekParasha()?.name || "החישוב לא ה
 console.log(YOUTUBE_API_KEY ? `יוטיוב: פעיל (${YOUTUBE_CHANNELS.length ? `${YOUTUBE_CHANNELS.length} ערוצים מאושרים` : "כל הערוצים"})` : "יוטיוב: כבוי (YOUTUBE_API_KEY לא מוגדר)");
 console.log(`חיפוש באינטרנט: ${WEB_SEARCH ? `פעיל${TAVILY_API_KEY ? " (עם מפתח)" : " (בלי מפתח, עד כ-30 ביום)"}` : "כבוי"}`);
 const googleMissing = [
-  !GOOGLE_URL_OK && `GOOGLE_SCRIPT_URL${GOOGLE_SCRIPT_URL ? " (צריך להתחיל ב-https://script.google.com ולהסתיים ב-/exec)" : ""}`,
-  !GOOGLE_SCRIPT_KEY && "GOOGLE_SCRIPT_KEY", !PIN_OK && "MAIL_PIN (6 עד 10 ספרות)",
+  !GOOGLE_KEY_OK && `GOOGLE_KEY${GOOGLE_KEY ? " (הערך לא הועתק במלואו)" : ""}`, !PIN_OK && "MAIL_PIN (6 עד 10 ספרות)",
 ].filter(Boolean);
 console.log(GOOGLE_ON ? "מייל ודרייב: פעיל" : `מייל ודרייב: ${MAIL_ON ? "רק הקראת מיילים" : "כבוי"} (חסר ${googleMissing.join(", ")})`);
 if (MAIL_ON) console.log(`כמות המיילים בתחילת השיחה: ${MAIL_PHONES.length ? "פעיל" : "כבוי (חסר MAIL_PHONES)"}`);
 if (GOOGLE_ON) {
-  google("count", {}, 60000).then(() => console.log("החיבור לחשבון הגוגל: תקין"), (err) => console.error("החיבור לחשבון הגוגל נכשל:", err.message));
+  checkGoogle(AbortSignal.timeout(60000)).then(() => console.log("החיבור לחשבון הגוגל: תקין"), (err) => console.error("החיבור לחשבון הגוגל נכשל:", err.message));
   refreshContacts();
 }
 console.log(`שיחות מוקלטות: ${TALKS ? "פעיל" : "כבוי"}`);
