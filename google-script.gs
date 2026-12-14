@@ -177,7 +177,7 @@ function fileText(request) {
     text = wordText(file);
   } else if (/^text\//.test(type)) {
     text = file.getBlob().getDataAsString();
-    if (text.includes("�")) text = file.getBlob().getDataAsString("windows-1255"); // קובץ טקסט ישן בעברית
+    if (text.includes("\ufffd")) text = file.getBlob().getDataAsString("windows-1255"); // קובץ טקסט ישן בעברית
   }
   return { text: text.slice(0, MAX_TEXT) };
 }
